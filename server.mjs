@@ -44,6 +44,27 @@ export function relay(config, file, tls) {
 						.get();
 					return reply(200, job ?? null);
 				}
+				// Only the worker can read pending ciphertexts. The 5000-job cap
+				// bounds the UUID list to 195001 bytes. Topics stay encrypted.
+				if (!sender && !post && route === "/pending") {
+					const ids = db
+						.prepare("SELECT id FROM jobs WHERE result IS NULL ORDER BY rowid")
+						.all();
+					return reply(
+						200,
+						ids.map((row) => row.id),
+					);
+				}
+				if (!sender && !post && route.startsWith("/pending/")) {
+					const id = route.slice(9);
+					if (!validId(id)) return reply(404);
+					const job = db
+						.prepare(
+							"SELECT id,request,claim FROM jobs WHERE id=? AND result IS NULL",
+						)
+						.get(id);
+					return reply(200, job ?? null);
+				}
 				const id = route.startsWith("/jobs/") && route.slice(6);
 				if (!validId(id)) return reply(404);
 				if (!post) {

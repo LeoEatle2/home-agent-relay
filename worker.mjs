@@ -163,6 +163,17 @@ export function worker(config, file, directory, options = {}) {
 		options.trustedSender === undefined ? null : trust(options.trustedSender);
 	if (trusted && (!options.auto || options.write))
 		throw Error("签名执行模式必须独立启用");
+	const parallel = options.parallel ?? (trusted ? 3 : 1);
+	if (
+		!Number.isInteger(parallel) ||
+		parallel < 1 ||
+		parallel > 16 ||
+		(!trusted && parallel !== 1)
+	)
+		throw Error("签名模式并发数应在 1–16 之间");
+	const running = new Map();
+	const hints = new Map();
+	let parallelApi = false;
 	const sandbox = options.write ? "workspace-write" : "read-only";
 	if (options.write && options.auto) throw Error("写入模式必须在本机逐条确认");
 	const lock = new DatabaseSync(`${file}.lock.sqlite`);
@@ -183,7 +194,7 @@ export function worker(config, file, directory, options = {}) {
 			.some((c) => c.name === "session")
 	)
 		db.exec("ALTER TABLE topics ADD COLUMN session TEXT");
-	async function execute(job) {
+	function decode(job) {
 		let task;
 		try {
 			task = open(config, `request/${job.id}`, job.request);
@@ -200,21 +211,28 @@ export function worker(config, file, directory, options = {}) {
 					text: "拒绝签名请求，请核对 Mac 公钥、参数和工作端版本",
 				};
 			}
-			if (task.action === "probe") {
-				let cli;
-				try {
-					cli = cliVersion();
-				} catch {
-					cli = "无法启动 Codex CLI";
-				}
-				const agents = [...adapters.keys()].filter(agentBin);
-				if (cli !== "无法启动 Codex CLI") agents.unshift("codex");
-				return {
-					ok: true,
-					text: `v2 signed sessions; ${cli}; read,write,full; persistent; agents=${agents.join(",")}`,
-				};
-			}
 		}
+		return { task, controlled };
+	}
+	async function execute(job) {
+		const decoded = decode(job);
+		if (decoded.ok === false) return decoded;
+		const { task, controlled } = decoded;
+		if (controlled && task.action === "probe") {
+			let cli;
+			try {
+				cli = cliVersion();
+			} catch {
+				cli = "无法启动 Codex CLI";
+			}
+			const agents = [...adapters.keys()].filter(agentBin);
+			if (cli !== "无法启动 Codex CLI") agents.unshift("codex");
+			return {
+				ok: true,
+				text: `v2 signed sessions; ${cli}; read,write,full; persistent; parallel=${parallelApi ? parallel : 1}; running=${[...running.values()].filter((r) => !r.probe).length}; agents=${agents.join(",")}`,
+			};
+		}
+		if (!task) return { ok: false, text: "消息无效" };
 		const { topic, message, created } = task;
 		if (
 			!validTopic(topic) ||
@@ -314,6 +332,9 @@ export function worker(config, file, directory, options = {}) {
 	async function step() {
 		const job = await api(config, "/next");
 		if (!job) return false;
+		return handle(job);
+	}
+	async function handle(job) {
 		if (!validId(job.id)) throw Error("消息 ID 无效");
 		const path = `/jobs/${job.id}`;
 		db.prepare("INSERT OR IGNORE INTO receipts(id,claim) VALUES(?,?)").run(
@@ -353,8 +374,62 @@ export function worker(config, file, directory, options = {}) {
 		await api(config, path, { claim, result });
 		return true;
 	}
+
+	// One poller owns the SQLite lock. Agents run concurrently, but a lane
+	// stays reserved through result upload. Failed uploads replay only the receipt.
+	async function poll() {
+		if (!trusted) return step();
+		let ids;
+		try {
+			ids = await api(config, "/pending");
+		} catch (err) {
+			if (err.status !== 404 || running.size) throw err;
+			parallelApi = false;
+			return step();
+		}
+		if (!Array.isArray(ids) || ids.length > 5000 || !ids.every(validId))
+			throw Error("无效的待办列表");
+		parallelApi = true;
+		const pending = new Set(ids);
+		for (const id of hints.keys()) if (!pending.has(id)) hints.delete(id);
+		// Snapshot lane reservations so a task that finishes during this scan
+		// cannot allow a later follow-up to overtake an earlier one.
+		const busy = new Set([...running.values()].map((r) => r.lane));
+		let slots = parallel - [...running.values()].filter((r) => !r.probe).length;
+		let started = false;
+		for (const id of ids) {
+			if (running.has(id)) continue;
+			const hint = hints.get(id);
+			if (hint && (busy.has(hint.lane) || (!hint.probe && slots === 0)))
+				continue;
+			const job = await api(config, `/pending/${id}`);
+			if (!job) continue;
+			if (job.id !== id) throw Error("待办 ID 不匹配");
+			const { task, controlled } = decode(job);
+			const probe = controlled && task?.action === "probe";
+			const lane = probe
+				? "#probe"
+				: validTopic(task?.topic)
+					? task.topic
+					: "#invalid";
+			hints.set(id, { probe, lane });
+			if (busy.has(lane) || (!probe && slots === 0)) continue;
+			busy.add(lane);
+			if (!probe) slots--;
+			started = true;
+			const promise = handle(job)
+				.catch((err) =>
+					console.error("任务回执异常", id, printable(err.message)),
+				)
+				.finally(() => running.delete(id));
+			running.set(id, { lane, probe, promise });
+		}
+		return started;
+	}
 	return {
 		step,
+		poll,
+		drain: () => Promise.all([...running.values()].map((r) => r.promise)),
 		close: () => {
 			db.close();
 			lock.close();

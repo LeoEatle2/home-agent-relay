@@ -53,6 +53,13 @@ async function main() {
 			() => console.log("中转服务已启动", server.address()),
 		);
 	} else if (command === "worker") {
+		const concurrency = rest.indexOf("--parallel");
+		let parallel;
+		if (concurrency !== -1) {
+			parallel = Number(rest.splice(concurrency, 2)[1]);
+			if (!rest.includes("--trust-full"))
+				throw Error("--parallel 需要 --trust-full");
+		}
 		const pos = rest.indexOf("--trust-full");
 		let trustedSender;
 		if (pos !== -1) {
@@ -71,6 +78,7 @@ async function main() {
 			auto,
 			write: rest.includes("--write"),
 			trustedSender,
+			parallel,
 		});
 		console.log(
 			"工作端已启动",
@@ -85,13 +93,14 @@ async function main() {
 			if (rest.includes("--once")) return await w.step();
 			while (true) {
 				try {
-					if (!(await w.step())) await sleep(3000);
+					if (!(await w.poll()) || trustedSender) await sleep(3000);
 				} catch (err) {
 					console.error(printable(err.message));
 					await sleep(10000);
 				}
 			}
 		} finally {
+			await w.drain();
 			w.close();
 		}
 	} else if (
@@ -141,7 +150,7 @@ async function main() {
 		throw Error(`等待超时，任务未取消。继续查询：node relay.mjs wait ${id}`);
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY] | sender-key | probe | new TOPIC [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [TEXT] | send/ask TOPIC [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel 1..16]] | sender-key | probe | new TOPIC [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [TEXT] | send/ask TOPIC [TEXT] | get/wait ID",
 		);
 	}
 }

@@ -7,6 +7,10 @@ description: 在家用 Windows 上安装、配对、启动和诊断 Home Agent R
 
 使用 Windows 原生 PowerShell、普通用户和这台机器自己的 Codex 登录。Mac 主动发任务并查询回复，Windows 轮询取件并在本机执行。只有同名话题会恢复同一个 CLI 会话。它不会同步整个桌面聊天记录，也不会自动向另一端发起新任务。
 
+## 并行工作端
+
+单进程签名工作端默认允许 3 个不同话题同时运行，同话题顺序处理。需要调整时在 worker 命令上使用 --parallel 1 到 16。用 Mac 的 home-agent probe 核对 parallel、running 及 agents。旧服务缺少 /pending 时降级为串行，需由服务管理员更新 server.mjs。工作端升级前等所有活动话题回传，保留数据库、证书和已有登录。
+
 ## 可选执行端
 
 多 Agent 工作端需要安装包含 agents.mjs 的新包。旧版 Home-Codex-Upgrade-v2.zip 只支持 Codex。保持已有配对和数据库。仅启用用户指定的 CLI，先核实本机安装、登录和绝对路径。启动签名工作端前，在同一 PowerShell 进程中把 HOME_AGENT_KIMI_BIN、HOME_AGENT_CLAUDE_BIN、HOME_AGENT_ANTIGRAVITY_BIN 或 HOME_AGENT_QODER_BIN 设为对应可信 .exe、.js 或 .mjs 的绝对路径。只设置需要的项。使用原生权限，可能联网、修改文件，无法承诺只读。启动后让 Mac 用 home-agent probe 核对配置列表，再检查实际回复和续聊。

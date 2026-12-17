@@ -1,10 +1,25 @@
 # Home Agent Relay
 
-从 Mac 把任务发到家里的 Windows，由指定的本地 Agent 执行并回传回复。Windows 主动通过 HTTPS 拉取任务。两台电脑无需直接互联。单对设备共用一个队列，按入队顺序执行。桌面聊天记录不会同步，视频等大文件可另走 Drive。
+从 Mac 把任务发到家里的 Windows，由指定的本地 Agent 执行并回传回复。Windows 主动通过 HTTPS 拉取任务。两台电脑无需直接互联。单对设备共用一个加密队列。签名模式下不同话题默认最多同时执行 3 个，同话题依次执行。桌面聊天记录不会同步，视频等大文件可另走 Drive。
+
+## 并行对话
+
+并行要求云端和 Windows 工作端都支持待办列表。新版签名工作端默认同时执行 3 个任务，可在 worker 的启动命令中添加 `--parallel 2` 调整（1 到 16）。不同话题各有工作目录和会话。相同话题的追问会等上一轮回复上传后再执行。共享 GPU、端口或外部文件仍可能冲突，请按机器负载限制重型任务数。
+
+```sh
+home-agent new render "制作视频"
+home-agent new research --agent kimi "整理公开资料"
+home-agent follow render "检查成片"
+home-agent probe
+```
+
+查看 `probe` 的 `parallel`（执行上限）、`running`（正在处理的任务数）和 `agents`。探测不占推理任务名额，仍需工作端在线轮询。旧版服务器没有 /pending 接口时工作端退回串行。旧客户端持续使用 /next。逐条人工确认和 --once 仍串行。
+
+升级中转服务器时保留原有的 TLS 证书、配置和 SQLite 文件，替换 server.mjs 后重启服务即可，无需数据库迁移。服务器只向工作端提供未完成的任务 ID 和对应密文。工作端本地核验话题和签名，避免中转端获知话题名称。不要启动多个工作端争用同一个数据库。
 
 ## 选择 Agent
 
-`home-agent` 是 Mac 的统一命令，旧命令 `home-codex` 仍可用。保留原有配对、数据库、Windows 目录和签名格式。默认使用 Codex。切换执行端需要两边都更新到包含 `agents.mjs` 的版本，云端无需升级。
+`home-agent` 是 Mac 的统一命令，旧命令 `home-codex` 仍可用。保留原有配对、数据库、Windows 目录和签名格式。默认使用 Codex。切换执行端需要两边都更新到包含 `agents.mjs` 的版本，切换 Agent 本身无需更新云端，并行调度需要同时更新 server.mjs 和工作端。
 
 | 执行端 | new 参数 | Windows 工作端环境变量 |
 | --- | --- | --- |
@@ -56,7 +71,7 @@ shasum -a 256 "$HOME/Downloads/Home-Agent-Upgrade.zip"
 
 - `--access read|write|full` 分别使用只读、工作区写入、完全访问。所有签名提交绑定消息 ID、时间、话题、正文和配置。旧版和未授权工作端会拒绝新协议。旧版 send/ask 沿用原先的规则，不能续接签名话题。
 - `--effort` 支持 default、minimal、low、medium、high、xhigh、max、ultra、persistent。`--persistent` 等于 `--effort persistent`。换用其他模型时默认沿用其推理强度，支持范围取决于 Windows CLI 和账号。不会主动回退到其他模型。持续模式取消中转客户端的一小时超时，仍受账号限额、CLI 和网络情况影响。
-- 新会话在任务根目录下创建 session-UUID 子目录。成功后 get 和 wait 在标准错误输出话题、CLI 会话 ID、目录及提交的执行参数，标准输出为回复。follow 只能使用同一签名方和保存的原配置。换权限或模型请另取话题。无法同时并行执行多个任务。中转服务按原策略仅保存约 7 天。
+- 新会话在任务根目录下创建 session-UUID 子目录。成功后 get 和 wait 在标准错误输出话题、CLI 会话 ID、目录及提交的执行参数，标准输出为回复。follow 只能使用同一签名方和保存的原配置。换权限或模型请另取话题。不同话题可并行运行。中转服务按原策略仅保存约 7 天。
 - 在 Mac 或 Linux 可用 `sh test/signed-smoke.sh` 测试真实只读两轮会话。若有多个 Codex CLI，请用 CODEX_BIN 指定支持目标模型的原生程序。
 
 ## 先验证

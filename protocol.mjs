@@ -110,7 +110,9 @@ export async function api(config, path, data) {
 	});
 	if (res.statusCode < 200 || res.statusCode >= 300) {
 		res.destroy();
-		throw Error(`中转服务返回 HTTP ${res.statusCode}`);
+		throw Object.assign(Error(`中转服务返回 HTTP ${res.statusCode}`), {
+			status: res.statusCode,
+		});
 	}
 	const chunks = [];
 	let n = 0;

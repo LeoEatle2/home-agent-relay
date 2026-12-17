@@ -483,3 +483,128 @@ test("only enabled agents run and follow uses the same CLI, directory and sessio
 		assert.match((await submit(follow)).text, /未启用/);
 	}
 });
+
+test("parallel topics, in-order follow-ups, bounded capacity and independent probes", async (t) => {
+	const { h, s, dir, start, result, file } = await fixture(t);
+	const privateKey = generateKeyPairSync("ed25519").privateKey;
+	const trustedSender = publicId(privateKey);
+	const submit = async (action, topic) => {
+		const id = randomUUID();
+		const task = makeTask(action, topic, ["test"]);
+		const request = seal(s, `request/${id}`, signed(privateKey, id, task));
+		await api(s, `/jobs/${id}`, { request });
+		return id;
+	};
+	assert.throws(() =>
+		worker(h, file, dir, { auto: true, trustedSender, parallel: 0 }),
+	);
+	assert.throws(() =>
+		worker(h, file, dir, { auto: true, trustedSender, parallel: 17 }),
+	);
+	const first = await submit("new", "render");
+	const follow1 = await submit("follow", "render");
+	const follow2 = await submit("follow", "render");
+	const short = await submit("new", "edit");
+	const other = await submit("new", "music");
+	const fourth = await submit("new", "preview");
+	const probe = await submit("probe");
+	const status = async (id) => (await api(s, `/jobs/${id}`)).status;
+	await assert.rejects(api(s, "/pending"), /404/);
+	await assert.rejects(api(s, `/pending/${first}`), /404/);
+	assert.deepEqual(await api(h, "/pending"), [
+		first,
+		follow1,
+		follow2,
+		short,
+		other,
+		fourth,
+		probe,
+	]);
+	const hold = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	let count = 0;
+	const w = start({
+		trustedSender,
+		run: async ({ remember, cwd, thread }) => {
+			count++;
+			remember(thread || randomUUID());
+			if (!thread && cwd.endsWith(first)) {
+				entered.resolve();
+				await hold.promise;
+			}
+			return "ok";
+		},
+	});
+	const done = async (id) => {
+		for (let i = 0; i < 180; i++) {
+			if ((await status(id)) === "done") return;
+			await new Promise((r) => setTimeout(r, 40));
+		}
+		assert.fail("Job did not complete");
+	};
+	try {
+		await w.poll();
+		await entered.promise;
+		await Promise.all([short, other, probe].map(done));
+		assert.match((await result(probe)).text, /parallel=3/);
+		assert.equal(await status(first), "claimed");
+		for (const id of [follow1, follow2, fourth])
+			assert.equal(await status(id), "queued");
+		await w.poll();
+		await done(fourth);
+		assert.equal(await status(first), "claimed");
+		assert.equal(await status(follow1), "queued");
+		assert.equal(count, 4);
+	} finally {
+		hold.resolve();
+		await w.drain();
+	}
+	await w.poll();
+	await w.drain();
+	assert.equal(await status(follow2), "queued");
+	const session = (await result(first)).session;
+	assert.deepEqual((await result(follow1)).session, session);
+	await w.poll();
+	await w.drain();
+	assert.deepEqual((await result(follow2)).session, session);
+	assert.equal(count, 6);
+	assert.deepEqual(await api(h, "/pending"), []);
+	assert.equal(await api(h, `/pending/${first}`), null);
+});
+
+test("a failed topic releases capacity, duplicates cannot open a second thread", async (t) => {
+	const { s, start, result } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const submit = async (topic) => {
+		const id = randomUUID();
+		const request = seal(
+			s,
+			`request/${id}`,
+			signed(key, id, makeTask("new", topic, ["run"])),
+		);
+		await api(s, `/jobs/${id}`, { request });
+		return id;
+	};
+	const fail = await submit("bad");
+	const ok = await submit("good");
+	const dupe = await submit("good");
+	let calls = 0;
+	const w = start({
+		parallel: 1,
+		trustedSender: publicId(key),
+		run: async ({ remember, cwd }) => {
+			calls++;
+			if (cwd.endsWith(fail)) throw Error("simulated offline");
+			remember(randomUUID());
+			return "ok";
+		},
+	});
+	for (let i = 0; i < 3; i++) {
+		await w.poll();
+		await w.drain();
+	}
+	assert.equal((await result(fail)).ok, false);
+	assert.equal((await result(ok)).ok, true);
+	assert.equal((await result(dupe)).ok, false);
+	assert.equal(calls, 2);
+});
