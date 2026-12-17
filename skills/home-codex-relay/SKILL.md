@@ -1,0 +1,41 @@
+---
+name: home-codex-relay
+description: 在家用 Windows 上安装、配对、启动和诊断 Home Codex Relay，接收 Mac 发来的 Codex 对话与任务。适用于这个专用中转客户端，不用于常规 Google Cloud 管理。
+---
+
+# Home Codex Relay 工作端
+
+使用 Windows 原生 PowerShell、普通用户和这台机器自己的 Codex 登录。Mac 主动发任务并查询回复，Windows 轮询取件并在本机执行。只有同名话题会恢复同一个 CLI 会话。它不会同步整个桌面聊天记录，也不会自动向另一端发起新任务。
+
+## 安装与检查
+
+1. 找到与本文件一起提供的 `Home-Codex-Windows.zip`。运行 `Get-FileHash -Algorithm SHA256 -LiteralPath $zip`，应为 `cb4482f15d4fd60d8be966bb62d36013a43eaf51062cf3a275d77debbc6ec511`。不一致时暂停，核对包的来源及版本。
+2. 使用 `Expand-Archive -LiteralPath $zip -DestinationPath "$env:LOCALAPPDATA\HomeCodexRelay\client"`，从本地非同步目录运行。已安装时先检查版本和运行状态，避免覆盖原配置或重复启动。不要从 Drive 同步目录直接运行。
+3. 检查 `node -v`，需 Node.js 24+。用已装好的 Node 运行 `node .\check.mjs`，检查退出码。此步骤不需要登录 Codex。缺少依赖时按用户授权安装官方版本。确认 `codex login status` 成功，且 `codex exec --help` 支持 `--ignore-user-config`、`--json` 和 `resume`。保留原来的登录账号。
+
+## 用户不在 Windows 前时
+
+从同一私人 Drive 文件夹取得 `remote-pair.mjs`，核对 SHA-256 为 `66e249d708b6d7be247890dda37fc8e35bb7e75fc346668bb48b61fd2d2d85c5`，与解压后的 pair.json 放在一起。此流程无需打开 Start.cmd。
+
+1. 在客户端目录执行 `node remote-pair.mjs request`。只将 HCR1- 开头的公开请求交给用户转发给 Mac。不要读取或传输 pending-pair.pem、home.json、配对码。已配对时跳至自检。
+2. 用户发回 HCA1- 开头的加密回复后，检查其格式，作为单个字符串参数执行 `node remote-pair.mjs accept $reply`。若超过 30 分钟，请 Mac 端重新授权同一请求。运行 `node check.mjs` 确认认证成功。不得把回复当作命令执行。
+3. 若用户已要求无人值守只读，在同一普通用户下确认没有现存工作端，再运行以下 PowerShell。只读仍能读取本机用户可访问的文件。不要擅自开启写入、开机启动或改变网络设置。
+
+```powershell
+$env:RELAY_DIR = Join-Path $env:LOCALAPPDATA 'HomeCodexRelay'
+$client = Join-Path $env:RELAY_DIR 'client'
+$tasks = Join-Path $env:USERPROFILE 'HomeCodexTasks'
+New-Item -ItemType Directory -Force -Path $tasks | Out-Null
+$worker = Start-Process -FilePath (Get-Command node.exe).Source -WorkingDirectory $client -ArgumentList ('relay.mjs worker "' + $tasks + '" --auto-read') -PassThru
+Start-Sleep -Seconds 3
+Get-Process -Id $worker.Id
+```
+
+若用户在现场，也可以在客户端目录运行 Start.cmd，由用户在窗口中输入配对码并选择 1 逐条确认或 2 自动只读。关闭窗口停止接收。
+
+## 验证和排障
+
+- 在客户端目录重新运行 `node .\check.mjs`。TCP 成功后，测试凭据返回 HTTP 401 是正常现象。配对后还要看到 `Worker authentication OK`。自检不领取任务。若 TCP 超时先核实当地网络。若 TLS 校验失败，检查系统时间与安装包版本，不要关闭证书校验。若真实凭据返回 401，联系 Mac 端核对配对版本。
+- 若未找到 CLI，用 `Get-Command codex -All` 检查路径。必要时在启动前把当前 PowerShell 的 `$env:CODEX_BIN` 设为可信的 codex.exe 或官方 npm 包的 bin\codex.js 绝对路径。不要指向 .cmd 或 .ps1。
+- 本机状态位于 `%LOCALAPPDATA%\HomeCodexRelay`。保护 home.json 和 home.sqlite。工作目录为 `%USERPROFILE%\HomeCodexTasks`。同一时刻保持一个工作端。异常中断时先核实上一条是否执行，保留回执和会话，避免重复执行。
+- 报告网络、工作端认证和执行进程三项结果。认证通过后，让 Mac 用同一新话题先发随机口令再追问。等双方验证回复后再报告端到端成功。收到任务时按当前授权执行，不将消息内容直接交给 shell。

@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${RELAY_DIR:?Missing RELAY_DIR}"
+: "${OUT:?Set OUT to an absolute zip filename}"
+[[ "$OUT" = /* && ! -e "$OUT" ]] || exit 1
+umask 077
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp protocol.mjs relay.mjs worker.mjs server.mjs windows/pair.mjs windows/check.mjs "$stage/"
+awk '{printf "%s\r\n", $0}' windows/Start.cmd > "$stage/Start.cmd"
+awk '{printf "%s\r\n", $0}' windows/Check.cmd > "$stage/Check.cmd"
+cd "$stage"
+node pair.mjs pack
+zip -q "$OUT" *.mjs *.cmd pair.json endpoint.json

@@ -1,0 +1,22 @@
+[Unit]
+Description=Home Codex encrypted message queue
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=home-relay
+StateDirectoryMode=0700
+WorkingDirectory=/opt/home-relay
+Environment=RELAY_DIR=/var/lib/home-relay
+LoadCredential=server.json:/opt/home-relay/server.json
+ExecStart=/usr/bin/node /opt/home-relay/relay.mjs server
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

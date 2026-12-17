@@ -1,0 +1,17 @@
+private/
+*.sqlite*
+*.log
+.DS_Store
+.home-relay/
+home.json
+sender.json
+server.json
+endpoint.json
+pair.json
+windows-pairing.txt
+*.zip
+*.key
+*.pem
+*.crt
+.env
+.env.*
