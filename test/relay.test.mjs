@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -356,3 +356,48 @@ test("sender CLI and worker CLI round trip with signed probe and fresh topic", a
 	assert.equal(result.stdout.trim(), "handled");
 	assert.equal(JSON.parse(result.stderr).access, "full");
 });
+
+test(
+	"Windows full-access launcher preserves pairing location and uses the pinned public key",
+	{ skip: process.platform !== "win32" },
+	async (t) => {
+		const root = mkdtempSync(join(tmpdir(), "relay launcher "));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const local = join(root, "HomeCodexRelay");
+		const client = join(local, "client-v2");
+		mkdirSync(client, { recursive: true });
+		const key = publicId(generateKeyPairSync("ed25519").privateKey);
+		const template = readFileSync("windows/Start-Full.cmd.in", "utf8").replace(
+			"__PUBLIC_KEY__",
+			key,
+		);
+		writeFileSync(
+			join(client, "Start-Full.cmd"),
+			template.replace(/\r?\n/g, "\r\n"),
+		);
+		writeFileSync(join(local, "home.json"), "{}");
+		writeFileSync(join(client, "check.mjs"), "console.log('preflight')");
+		writeFileSync(
+			join(client, "relay.mjs"),
+			`
+  import {writeFileSync} from "node:fs"
+  writeFileSync("launched.json",JSON.stringify([process.env.RELAY_DIR,...process.argv.slice(2)]))
+ `,
+		);
+		const env = { ...process.env, LOCALAPPDATA: root, USERPROFILE: root };
+		const child = promisify(execFile)(
+			process.env.ComSpec || "cmd.exe",
+			["/d", "/c", "Start-Full.cmd"],
+			{ env, cwd: client, timeout: 15000 },
+		);
+		child.child.stdin.end("x\\n");
+		await child;
+		assert.deepEqual(JSON.parse(readFileSync(join(client, "launched.json"))), [
+			local,
+			"worker",
+			join(root, "HomeCodexTasks"),
+			"--trust-full",
+			key,
+		]);
+	},
+);
