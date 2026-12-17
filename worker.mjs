@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
+import { desktopThread } from "./desktop.mjs";
 import {
 	api,
 	hash,
@@ -58,6 +59,7 @@ export function cliVersion() {
 }
 
 export async function runCodex({
+	topic,
 	cwd,
 	sandbox,
 	message,
@@ -66,6 +68,15 @@ export async function runCodex({
 	profile,
 }) {
 	const [bin, ...args] = codexCommand();
+	const desktop = process.env.RELAY_DESKTOP ?? (process.platform === "win32" ? "1" : "0");
+	if (!thread && desktop === "1") {
+		try {
+			thread = await desktopThread([bin, ...args], { cwd, sandbox, profile, topic });
+		} catch {
+			// No turn was submitted. Older CLIs can still execute the task once.
+			console.warn("桌面会话初始化失败，本次使用普通 CLI 会话");
+		}
+	}
 	args.push(
 		"exec",
 		"--ignore-user-config",
@@ -286,6 +297,7 @@ export function worker(config, file, directory, options = {}) {
 		let text;
 		try {
 			text = await (options.run ?? runCodex)({
+				topic,
 				cwd: workdir,
 				sandbox: permission,
 				thread,

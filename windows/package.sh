@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 umask 077
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp protocol.mjs sessions.mjs relay.mjs worker.mjs server.mjs windows/pair.mjs windows/check.mjs "$stage/"
+cp protocol.mjs sessions.mjs relay.mjs worker.mjs desktop.mjs server.mjs windows/pair.mjs windows/check.mjs "$stage/"
 awk '{printf "%s\r\n", $0}' windows/Start.cmd > "$stage/Start.cmd"
 awk '{printf "%s\r\n", $0}' windows/Check.cmd > "$stage/Check.cmd"
 cd "$stage"

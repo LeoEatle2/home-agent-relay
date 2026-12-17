@@ -263,11 +263,15 @@ test("bound signatures, model argument validation and explicit access", () => {
 	assert.throws(() => settings({ access: "unknown" }));
 });
 
-test("actual child process receives full access flags on both turns; prompt stays on stdin", async (t) => {
+test("desktop new and follow use one named thread, with task text only on exec stdin", async (t) => {
 	const { dir, s, start, result } = await fixture(t);
 	const old = process.env.CODEX_BIN;
+	const desktop = process.env.RELAY_DESKTOP;
+	process.env.RELAY_DESKTOP = "1";
 	process.env.CODEX_BIN = join(dir, "fake.mjs");
 	t.after(() => {
+		if (desktop === undefined) delete process.env.RELAY_DESKTOP;
+		else process.env.RELAY_DESKTOP = desktop;
 		if (old) process.env.CODEX_BIN = old;
 		else delete process.env.CODEX_BIN;
 	});
@@ -275,8 +279,19 @@ test("actual child process receives full access flags on both turns; prompt stay
 	writeFileSync(
 		process.env.CODEX_BIN,
 		`
- import {readFileSync} from 'node:fs'
+ import {readFileSync,appendFileSync} from 'node:fs'
+ import {createInterface} from 'node:readline'
  const emit=v=>console.log(JSON.stringify(v))
+ if(process.argv[2]==='app-server'){
+  for await(const line of createInterface({input:process.stdin})){
+   const {id,method,params}=JSON.parse(line)
+   appendFileSync("rpc.log",line+"\\n")
+   if(!id)continue
+   emit({method:"notification"})
+   emit({id,result:method==="thread/start"?{thread:{id:"${thread}"}}:{}})
+  }
+  process.exit(0)
+ }
  emit({type:"thread.started",thread_id:"${thread}"})
  emit({type:"item.completed",item:{type:"agent_message",text:JSON.stringify([process.argv.slice(2),readFileSync(0,'utf8')])}})
  emit({type:"turn.completed"})
@@ -303,10 +318,50 @@ test("actual child process receives full access flags on both turns; prompt stay
 			args[args.indexOf("-c") + 1],
 			'model_reasoning_effort="persistent"',
 		);
-		assert.equal(args.includes("resume"), action === "follow");
-		if (action === "follow") assert.equal(args.at(-2), thread);
+		assert.equal(args.at(-3), "resume");
+		assert.equal(args.at(-2), thread);
 		assert.equal(args.at(-1), "-");
+		const log = readFileSync(join(answer.session.cwd, "rpc.log"), "utf8");
+		assert.ok(!log.includes(message));
+		const calls = log.trim().split("\n").map(line => JSON.parse(line));
+		assert.deepEqual(calls.map(c => c.method), [
+			"initialize", "initialized", "thread/start", "thread/name/set",
+		]);
+		assert.deepEqual(calls[2].params, {
+			cwd: answer.session.cwd, sandbox: "danger-full-access",
+			approvalPolicy: "never", model: "gpt-6.3-astra", ephemeral: false,
+		});
+		assert.deepEqual(calls[3].params, { threadId: thread, name: "Mac · render" });
 	}
+});
+
+test("an incompatible app-server falls back before sending a single read-only turn", async (t) => {
+	const { dir, enqueue, start, result } = await fixture(t);
+	const env = { ...process.env };
+	t.after(() => {
+		for (const name of ["RELAY_DESKTOP", "CODEX_BIN"]) {
+			if (env[name] === undefined) delete process.env[name];
+			else process.env[name] = env[name];
+		}
+	});
+	process.env.RELAY_DESKTOP = "1";
+	process.env.CODEX_BIN = join(dir, "old.mjs");
+	writeFileSync(process.env.CODEX_BIN, `
+ import {appendFileSync,readFileSync} from "node:fs"
+ appendFileSync("events",process.argv[2]+"\\n")
+ if(process.argv[2]==="app-server")process.exit(1)
+ const emit=v=>console.log(JSON.stringify(v))
+ emit({type:"thread.started",thread_id:"${randomUUID()}"})
+ emit({type:"item.completed",item:{type:"agent_message",text:JSON.stringify([process.argv.slice(2),readFileSync(0,'utf8')])}})
+ emit({type:"turn.completed"})
+ `);
+	const id = await enqueue("旧版", "hello");
+	await start().step();
+	const [args, input] = JSON.parse((await result(id)).text);
+	assert.equal(input, "hello");
+	assert.ok(!args.includes("resume"));
+	assert.equal(args[args.indexOf("--sandbox") + 1], "read-only");
+	assert.equal(readFileSync(join(dir, "events"), "utf8"), "app-server\nexec\n");
 });
 
 import { execFile } from "node:child_process";

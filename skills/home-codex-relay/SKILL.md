@@ -16,6 +16,10 @@ description: 在家用 Windows 上安装、配对、启动和诊断 Home Codex R
 3. 经用户授权，使用当前普通用户在可见的独立窗口启动 Start-Full.cmd 并保持运行，核实工作端进程存在。无需管理员权限。不要安装隐藏服务或修改系统安全设置。关闭工作端即可停止接收新请求。
 4. 回报 CLI 版本、工作端进程和公钥。让 Mac 运行 home-codex probe 确认，再发签名任务。新建会话默认完全访问，能够修改该账号有权操作的文件。新目录只是文件组织方式。
 
+## 桌面会话检查
+
+新版 Windows 工作端默认使用同目录的 desktop.mjs 创建并命名桌面会话。用新话题检查 Codex 桌面端的「最近」列表是否出现「Mac · 话题名」，再用 follow 核对两轮会话 ID 相同。已有话题保留原来的来源。未显示时先核对账号、CODEX_HOME、是否设置了 RELAY_DESKTOP=0，以及工作端是否提示桌面会话初始化失败。不要修改 Codex 的数据库，也不要为刷新列表重发任务。
+
 ## 安装与检查
 
 1. 找到与本文件一起提供的 `Home-Codex-Windows.zip`。运行 `Get-FileHash -Algorithm SHA256 -LiteralPath $zip`，应为 `cb4482f15d4fd60d8be966bb62d36013a43eaf51062cf3a275d77debbc6ec511`。不一致时暂停，核对包的来源及版本。
