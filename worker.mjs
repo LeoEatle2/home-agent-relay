@@ -15,7 +15,13 @@ import {
 	validId,
 	validTopic,
 } from "./protocol.mjs";
-import { permissions, settings, trust, verified } from "./sessions.mjs";
+import {
+	parseParallel,
+	permissions,
+	settings,
+	trust,
+	verified,
+} from "./sessions.mjs";
 
 function codexCommand() {
 	if (process.env.CODEX_BIN) {
@@ -163,14 +169,12 @@ export function worker(config, file, directory, options = {}) {
 		options.trustedSender === undefined ? null : trust(options.trustedSender);
 	if (trusted && (!options.auto || options.write))
 		throw Error("签名执行模式必须独立启用");
-	const parallel = options.parallel ?? (trusted ? 3 : 1);
-	if (
-		!Number.isInteger(parallel) ||
-		parallel < 1 ||
-		parallel > 16 ||
-		(!trusted && parallel !== 1)
-	)
-		throw Error("签名模式并发数应在 1–16 之间");
+	if (!trusted && options.parallel !== undefined)
+		throw Error("并发设置需要签名模式");
+	const initial =
+		options.parallel === undefined
+			? undefined
+			: parseParallel(options.parallel);
 	const running = new Map();
 	const hints = new Map();
 	let parallelApi = false;
@@ -194,6 +198,28 @@ export function worker(config, file, directory, options = {}) {
 			.some((c) => c.name === "session")
 	)
 		db.exec("ALTER TABLE topics ADD COLUMN session TEXT");
+	let parallel = 1;
+	function setLimit(value) {
+		db.prepare("INSERT OR REPLACE INTO concurrency(owner,cap) VALUES(?,?)").run(
+			options.trustedSender,
+			String(value),
+		);
+		parallel = value;
+	}
+	if (trusted) {
+		db.exec(
+			"CREATE TABLE IF NOT EXISTS concurrency (owner TEXT PRIMARY KEY,cap TEXT NOT NULL)",
+		);
+		if (initial !== undefined) setLimit(initial);
+		else
+			parallel = parseParallel(
+				db
+					.prepare("SELECT cap FROM concurrency WHERE owner=?")
+					.get(options.trustedSender)?.cap ?? "unlimited",
+			);
+	}
+	const available = () =>
+		parallel === "unlimited" ? Infinity : Math.max(0, parallel - running.size);
 	function decode(job) {
 		let task;
 		try {
@@ -218,6 +244,15 @@ export function worker(config, file, directory, options = {}) {
 		const decoded = decode(job);
 		if (decoded.ok === false) return decoded;
 		const { task, controlled } = decoded;
+		if (controlled && task.action === "parallel") {
+			if (!parallelApi)
+				return { ok: false, text: "服务端或单次工作端不支持并行调度" };
+			setLimit(task.limit);
+			return {
+				ok: true,
+				text: `parallel=${parallel}; running=${running.size}`,
+			};
+		}
 		if (controlled && task.action === "probe") {
 			let cli;
 			try {
@@ -229,7 +264,7 @@ export function worker(config, file, directory, options = {}) {
 			if (cli !== "无法启动 Codex CLI") agents.unshift("codex");
 			return {
 				ok: true,
-				text: `v2 signed sessions; ${cli}; read,write,full; persistent; parallel=${parallelApi ? parallel : 1}; running=${[...running.values()].filter((r) => !r.probe).length}; agents=${agents.join(",")}`,
+				text: `v2 signed sessions; ${cli}; read,write,full; persistent; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${agents.join(",")}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
@@ -395,34 +430,38 @@ export function worker(config, file, directory, options = {}) {
 		// Snapshot lane reservations so a task that finishes during this scan
 		// cannot allow a later follow-up to overtake an earlier one.
 		const busy = new Set([...running.values()].map((r) => r.lane));
-		let slots = parallel - [...running.values()].filter((r) => !r.probe).length;
+		let slots = available();
 		let started = false;
 		for (const id of ids) {
 			if (running.has(id)) continue;
 			const hint = hints.get(id);
-			if (hint && (busy.has(hint.lane) || (!hint.probe && slots === 0)))
-				continue;
+			if (hint && (busy.has(hint) || slots === 0)) continue;
 			const job = await api(config, `/pending/${id}`);
 			if (!job) continue;
 			if (job.id !== id) throw Error("待办 ID 不匹配");
 			const { task, controlled } = decode(job);
-			const probe = controlled && task?.action === "probe";
-			const lane = probe
-				? "#probe"
-				: validTopic(task?.topic)
-					? task.topic
-					: "#invalid";
-			hints.set(id, { probe, lane });
-			if (busy.has(lane) || (!probe && slots === 0)) continue;
+			if (
+				controlled &&
+				(task.action === "probe" || task.action === "parallel")
+			) {
+				// Controls are authenticated and serialized, even when every slot is busy.
+				await handle(job);
+				slots = available();
+				started = true;
+				continue;
+			}
+			const lane = validTopic(task?.topic) ? task.topic : "#invalid";
+			hints.set(id, lane);
+			if (busy.has(lane) || slots === 0) continue;
 			busy.add(lane);
-			if (!probe) slots--;
+			slots--;
 			started = true;
 			const promise = handle(job)
 				.catch((err) =>
 					console.error("任务回执异常", id, printable(err.message)),
 				)
 				.finally(() => running.delete(id));
-			running.set(id, { lane, probe, promise });
+			running.set(id, { lane, promise });
 		}
 		return started;
 	}

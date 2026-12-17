@@ -9,7 +9,7 @@ description: 在家用 Windows 上安装、配对、启动和诊断 Home Agent R
 
 ## 并行工作端
 
-单进程签名工作端默认允许 3 个不同话题同时运行，同话题顺序处理。需要调整时在 worker 命令上使用 --parallel 1 到 16。用 Mac 的 home-agent probe 核对 parallel、running 及 agents。旧服务缺少 /pending 时降级为串行，需由服务管理员更新 server.mjs。工作端升级前等所有活动话题回传，保留数据库、证书和已有登录。
+单进程签名工作端默认不限并发，同话题顺序处理。需要调整时可在 Mac 执行 home-agent parallel 数字 或 home-agent parallel unlimited。工作端启动时可用 --parallel 覆盖已存值。用 Mac 的 home-agent probe 核对 parallel、running 及 agents。旧服务缺少 /pending 时降级为串行，需由服务管理员更新 server.mjs。工作端升级前等所有活动话题回传，保留数据库、证书和已有登录。
 
 ## 可选执行端
 

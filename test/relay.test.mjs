@@ -499,7 +499,7 @@ test("parallel topics, in-order follow-ups, bounded capacity and independent pro
 		worker(h, file, dir, { auto: true, trustedSender, parallel: 0 }),
 	);
 	assert.throws(() =>
-		worker(h, file, dir, { auto: true, trustedSender, parallel: 17 }),
+		worker(h, file, dir, { auto: true, trustedSender, parallel: -1 }),
 	);
 	const first = await submit("new", "render");
 	const follow1 = await submit("follow", "render");
@@ -524,6 +524,7 @@ test("parallel topics, in-order follow-ups, bounded capacity and independent pro
 	const entered = Promise.withResolvers();
 	let count = 0;
 	const w = start({
+		parallel: 3,
 		trustedSender,
 		run: async ({ remember, cwd, thread }) => {
 			count++;
@@ -607,4 +608,65 @@ test("a failed topic releases capacity, duplicates cannot open a second thread",
 	assert.equal((await result(ok)).ok, true);
 	assert.equal((await result(dupe)).ok, false);
 	assert.equal(calls, 2);
+});
+
+test("unlimited by default, signed live limits survive restart without interrupting running work", async (t) => {
+	const { s, start, result } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const trustedSender = publicId(key);
+	const submit = async (action, topic, signer = key) => {
+		const id = randomUUID();
+		const task = makeTask(action, topic, action === "new" ? ["run"] : []);
+		await api(s, `/jobs/${id}`, {
+			request: seal(s, `request/${id}`, signed(signer, id, task)),
+		});
+		return id;
+	};
+	const release = Promise.withResolvers();
+	let calls = 0;
+	const run = async ({ remember }) => {
+		remember(randomUUID());
+		calls++;
+		await release.promise;
+		return "ok";
+	};
+	const w = start({ trustedSender, run });
+	for (let i = 0; i < 18; i++) await submit("new", `render${i}`);
+	const limit = await submit("parallel", "1");
+	const waiting = await submit("new", "waiting");
+	const unauthorized = await submit(
+		"parallel",
+		"unlimited",
+		generateKeyPairSync("ed25519").privateKey,
+	);
+	try {
+		await w.poll();
+		for (let i = 0; calls < 18 && i < 100; i++)
+			await new Promise((r) => setTimeout(r, 10));
+		assert.equal(calls, 18);
+		assert.match((await result(limit)).text, /parallel=1; running=18/);
+		await w.poll();
+		assert.equal((await api(s, `/jobs/${waiting}`)).status, "queued");
+	} finally {
+		release.resolve();
+		await w.drain();
+	}
+	const w2 = start({ trustedSender, run });
+	const second = await submit("new", "second");
+	await w2.poll();
+	await w2.drain();
+	assert.equal((await result(waiting)).ok, true);
+	assert.equal((await api(s, `/jobs/${second}`)).status, "queued");
+	await w2.poll();
+	await w2.drain();
+	assert.equal((await result(unauthorized)).ok, false);
+	const high = await submit("parallel", "50");
+	const reset = await submit("parallel", "unlimited");
+	await w2.poll();
+	await w2.drain();
+	assert.equal((await result(second)).ok, true);
+	assert.match((await result(high)).text, /parallel=50/);
+	assert.match((await result(reset)).text, /parallel=unlimited/);
+	for (const invalid of ["0", "1.2", "-1", "1e3", "9007199254740992"])
+		assert.throws(() => makeTask("parallel", invalid, []));
 });

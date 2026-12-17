@@ -27,6 +27,18 @@ const efforts = new Set([
 	"ultra",
 	"persistent",
 ]);
+export function parseParallel(value) {
+	if (value === "unlimited") return value;
+	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0)
+		return value;
+	if (
+		typeof value === "string" &&
+		/^[1-9][0-9]*$/.test(value) &&
+		Number.isSafeInteger(Number(value))
+	)
+		return Number(value);
+	throw Error("并发上限必须是正整数或 unlimited");
+}
 export function settings({ agent = "codex", model, effort, access } = {}) {
 	if (agent !== "codex") {
 		if (!adapters.has(agent)) throw Error("未知 Agent");
@@ -108,6 +120,8 @@ export function verified(key, id, envelope) {
 	)
 		throw Error("消息过期");
 	if (task.action === "probe") return task;
+	if (task.action === "parallel")
+		return { ...task, limit: parseParallel(task.limit) };
 	if (
 		!validTopic(task.topic) ||
 		typeof task.message !== "string" ||
@@ -134,6 +148,10 @@ export function makeTask(
 ) {
 	const created = Date.now();
 	if (action === "probe") return { action, created };
+	if (action === "parallel") {
+		if (args.length) throw Error("用法：home-agent parallel 数字或 unlimited");
+		return { action, created, limit: parseParallel(topic) };
+	}
 	if (!validTopic(topic))
 		throw Error("请提供话题名，支持中英文、数字、下划线与短横线");
 	const { values, positionals } = parseArgs({
