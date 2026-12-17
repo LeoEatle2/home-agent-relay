@@ -1,5 +1,5 @@
 {
-  "name": "home-codex-relay",
+  "name": "home-agent-relay",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24.0.0" },

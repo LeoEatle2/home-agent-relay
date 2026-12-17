@@ -1,20 +1,24 @@
 ---
-name: home-codex-relay
-description: 在家用 Windows 上安装、配对、启动和诊断 Home Codex Relay，接收 Mac 发来的 Codex 对话与任务。适用于这个专用中转客户端，不用于常规 Google Cloud 管理。
+name: home-agent-relay
+description: 在家用 Windows 上安装、配对、启动和诊断 Home Agent Relay，接收 Mac 发给 Codex、Kimi、Claude Code、Antigravity 或 Qoder 的任务。适用于这个专用中转客户端，不用于常规 Google Cloud 管理。
 ---
 
-# Home Codex Relay 工作端
+# Home Agent Relay 工作端
 
 使用 Windows 原生 PowerShell、普通用户和这台机器自己的 Codex 登录。Mac 主动发任务并查询回复，Windows 轮询取件并在本机执行。只有同名话题会恢复同一个 CLI 会话。它不会同步整个桌面聊天记录，也不会自动向另一端发起新任务。
+
+## 可选执行端
+
+多 Agent 工作端需要安装包含 agents.mjs 的新包。旧版 Home-Codex-Upgrade-v2.zip 只支持 Codex。保持已有配对和数据库。仅启用用户指定的 CLI，先核实本机安装、登录和绝对路径。启动签名工作端前，在同一 PowerShell 进程中把 HOME_AGENT_KIMI_BIN、HOME_AGENT_CLAUDE_BIN、HOME_AGENT_ANTIGRAVITY_BIN 或 HOME_AGENT_QODER_BIN 设为对应可信 .exe、.js 或 .mjs 的绝对路径。只设置需要的项。使用原生权限，可能联网、修改文件，无法承诺只读。启动后让 Mac 用 home-agent probe 核对配置列表，再检查实际回复和续聊。
 
 ## 已配对用户升级至 v2
 
 当用户要求由指定 Mac 远程选择模型、持续模式和完全访问时，优先使用已配对的升级流程。无需重新配对，也无需在 Windows 输入配对码。
 
-1. 使用用户提供的私有 Home-Codex-Upgrade-v2.zip，核对独立取得的 SHA-256 和 Start-Full.cmd 中的 SENDER 公钥。解压到 %LOCALAPPDATA%\HomeCodexRelay\client-v2，保留已有 home.json、home.sqlite 和旧客户端。确认 Node.js 24+、Codex 登录和模型支持情况。旧 CLI 可能看不到 gpt-6.3-astra。可用 CODEX_BIN 指定已验证的新版 CLI。
+1. 使用用户提供的私有 Home-Agent-Upgrade.zip 或旧版 Home-Codex-Upgrade-v2.zip，核对独立取得的 SHA-256 和 Start-Full.cmd 中的 SENDER 公钥。解压到 %LOCALAPPDATA%\HomeCodexRelay\client-v2，保留已有 home.json、home.sqlite 和旧客户端。确认 Node.js 24+、Codex 登录和模型支持情况。旧 CLI 可能看不到 gpt-6.3-astra。可用 CODEX_BIN 指定已验证的新版 CLI。
 2. 从新目录运行 node check.mjs。检查旧进程的完整命令行及子进程，确认空闲后只停止本用户的旧中转工作端。避免停止其他 Node 或 Codex 进程。Windows 已运行对应公钥的新版时不要重复启动。
 3. 经用户授权，使用当前普通用户在可见的独立窗口启动 Start-Full.cmd 并保持运行，核实工作端进程存在。无需管理员权限。不要安装隐藏服务或修改系统安全设置。关闭工作端即可停止接收新请求。
-4. 回报 CLI 版本、工作端进程和公钥。让 Mac 运行 home-codex probe 确认，再发签名任务。新建会话默认完全访问，能够修改该账号有权操作的文件。新目录只是文件组织方式。
+4. 回报 CLI 版本、工作端进程和公钥。让 Mac 运行 home-agent probe 确认，再发签名任务。Codex 签名新建会话默认完全访问，能够修改该账号有权操作的文件。新目录只是文件组织方式。
 
 ## 安装与检查
 

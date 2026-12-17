@@ -401,3 +401,85 @@ test(
 		]);
 	},
 );
+
+test("agent profiles reject unsupported overrides and cannot switch on follow", () => {
+	for (const flags of [
+		["--agent", "unknown"],
+		["--agent", "constructor"],
+		["--agent", "kimi", "--persistent"],
+		["--agent", "qoder", "--model", "gpt"],
+		["--agent", "claude", "--access", "read"],
+		["--agent", "antigravity", "--access", "full"],
+		["--agent", "codex", "--access", "native"],
+	])
+		assert.throws(() => makeTask("new", "project", [...flags, "test"]));
+	assert.throws(() =>
+		makeTask("follow", "project", ["--agent", "kimi", "test"]),
+	);
+	assert.deepEqual(settings({ agent: "codex" }), settings());
+});
+
+test("only enabled agents run and follow uses the same CLI, directory and session after restart", async (t) => {
+	const { s, start, result, dir } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	async function submit(task) {
+		const id = randomUUID();
+		const request = seal(s, `request/${id}`, signed(key, id, task));
+		await api(s, `/jobs/${id}`, { request });
+		await start({ trustedSender: publicId(key) }).step();
+		return result(id);
+	}
+	const message = "--help $(echo injected)\n你好";
+	for (const agent of ["kimi", "claude", "qoder", "antigravity"]) {
+		const env = `HOME_AGENT_${agent.toUpperCase()}_BIN`;
+		const original = process.env[env];
+		t.after(() => {
+			if (original === undefined) delete process.env[env];
+			else process.env[env] = original;
+		});
+		const task = makeTask("new", agent, ["--agent", agent], () => message);
+		process.env[env] = "relative.exe";
+		assert.match((await submit(task)).text, /未启用/);
+		const bin = join(dir, `${agent} mock.mjs`);
+		process.env[env] = bin;
+		writeFileSync(
+			bin,
+			`
+			import {readFileSync, writeFileSync, existsSync} from "node:fs";
+			import assert from "node:assert/strict";
+			const agent = "${agent}", message = ${JSON.stringify(message)};
+			const args = process.argv.slice(2);
+			const input = readFileSync(0, "utf8");
+			const follow = existsSync("session");
+			const id = follow ? readFileSync("session","utf8") : "${randomUUID()}";
+			if (agent === "kimi" && args[0] === "session") {
+				assert.equal(args[1], "list");
+				assert.equal(args[3], process.cwd());
+				console.log(JSON.stringify([{id}]));
+			} else {
+				if (agent === "kimi") {
+					assert.deepEqual(args, ["--prompt="+message,...(follow?["--session",id]:[])]);
+				} else if (agent === "antigravity") {
+					assert.deepEqual(args, ["--output-format","json","--print="+message,...(follow?["--conversation",id]:[])]);
+				} else {
+					assert.equal(input,message);
+					assert.deepEqual(args, ["-p",follow?"--resume":"--session-id",follow?id:args[2]]);
+				}
+				const text = agent + (follow?" again":" first");
+				writeFileSync("session", ["claude","qoder"].includes(agent)?args[2]:id);
+				console.log(agent === "antigravity" ? JSON.stringify({conversation_id:id,status:"SUCCESS",response:text}) : text);
+			}
+		`,
+		);
+		const first = await submit(task);
+		assert.equal(first.text, `${agent} first`);
+		assert.equal(first.session.agent, agent);
+		assert.equal(first.session.access, "native");
+		const follow = makeTask("follow", agent, [], () => message);
+		const second = await submit(follow);
+		assert.equal(second.text, `${agent} again`);
+		assert.deepEqual(second.session, first.session);
+		delete process.env[env];
+		assert.match((await submit(follow)).text, /未启用/);
+	}
+});

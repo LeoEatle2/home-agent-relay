@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Home Codex Relay - signed full access
+title Home Agent Relay - signed full access
 set "RELAY_DIR=%LOCALAPPDATA%\HomeCodexRelay"
 set "TASK_DIR=%USERPROFILE%\HomeCodexTasks"
 set "SENDER=__PUBLIC_KEY__"

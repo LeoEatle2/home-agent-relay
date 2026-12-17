@@ -1,30 +1,57 @@
-# Home Codex Relay
+# Home Agent Relay
 
-Mac 通过 HTTPS 发消息，Windows 主动拉取，在家用账号的本地 Codex CLI 中新建或继续指定话题，回传最终文本。两台电脑不用互联。视频和大文件另走 Drive。只支持一对设备、单队列，按入队顺序执行。没有桌面控制，也不会合并两边已有聊天记录。
+从 Mac 把任务发到家里的 Windows，由指定的本地 Agent 执行并回传回复。Windows 主动通过 HTTPS 拉取任务。两台电脑无需直接互联。单对设备共用一个队列，按入队顺序执行。桌面聊天记录不会同步，视频等大文件可另走 Drive。
+
+## 选择 Agent
+
+`home-agent` 是 Mac 的统一命令，旧命令 `home-codex` 仍可用。保留原有配对、数据库、Windows 目录和签名格式。默认使用 Codex。切换执行端需要两边都更新到包含 `agents.mjs` 的版本，云端无需升级。
+
+| 执行端 | new 参数 | Windows 工作端环境变量 |
+| --- | --- | --- |
+| Codex | `--agent codex`（可省略） | `CODEX_BIN`（可选） |
+| Kimi Code | `--agent kimi` | `HOME_AGENT_KIMI_BIN` |
+| Claude Code | `--agent claude` | `HOME_AGENT_CLAUDE_BIN` |
+| [Antigravity CLI](https://antigravity.google/docs/cli/headless/) | `--agent antigravity` | `HOME_AGENT_ANTIGRAVITY_BIN` |
+| [Qoder CLI](https://docs.qoder.com/cli/run-in-scripts) | `--agent qoder` | `HOME_AGENT_QODER_BIN` |
+
+先在 Windows 上安装、登录所需 CLI。仅在启动签名工作端的终端里为需要的执行端设置可信的绝对路径（.exe、.js 或 .mjs），例如 `$env:HOME_AGENT_CLAUDE_BIN = (Get-Command claude.exe -CommandType Application).Source`。在同一窗口运行 `.\\Start-Full.cmd`。未配置的扩展默认关闭。请先阅读下方签名授权说明，信任此 Mac 也会允许它提交完全访问的 Codex 任务。
+
+```sh
+./home-agent probe
+./home-agent new review --agent claude "检查工作目录并总结发现"
+./home-agent wait 消息ID
+./home-agent follow review "列出优先级最高的三项"
+```
+
+- `probe` 返回的 `agents=` 列出工作端配置的路由。它不会验证每个 CLI 的登录与模型可用性。旧版工作端没有这个列表。不要把新执行端的任务发给旧版。旧命令 `ask` 和 `send` 仍只调用 Codex。
+- 新执行端采用 `native` 权限，沿用本机 CLI 的默认模型、权限和工具配置，可能允许写文件和联网。不会附加跳过确认的参数。需要只读保证时不要使用 native。仅 Codex 接受下述模型、推理强度与沙箱选项。工作端拒绝未知执行端、未启用的路径及不兼容的选项，避免改用其他 Agent。
+- `follow` 按话题恢复原执行端和会话，切换执行端请新建话题。Claude Code 和 Qoder 需支持 `-p`、`--session-id`、`--resume`。Kimi Code 需支持 `--prompt`、`--session` 和 `session list --cwd ... --json`，每个工作目录只能有一个对应会话。Antigravity 需支持 JSON 输出和 `--conversation`。
+- Claude Code 和 Qoder 从标准输入读消息。Kimi 与 Antigravity 使用单个命令行参数，受系统长度限制，正文可能出现在本机进程列表中。请勿发送密钥或敏感材料。
+- 增加执行端时，在 `agents.mjs` 注册适配函数，返回会话 ID 和回复文本，并在测试中覆盖新建、重启后续聊及禁用场景。
 
 ## v2 签名会话（已配对设备）
 
-Mac 可在每次新建会话时选择模型、推理强度和权限。仅在信任的个人设备上启用。签名任务的默认值为 `gpt-6.3-astra`、`persistent`、`full`。完全访问使用当前 Windows 账号的本机权限，Codex 可以联网、修改和删除该用户能访问的文件。独立任务目录只用于整理文件，无法限制完全访问的范围。不要把发信凭据或签名私钥交给其他人。
+使用 Codex 时，Mac 可在每次新建会话时选择模型、推理强度和权限。仅在信任的个人设备上启用。签名任务的默认值为 `gpt-6.3-astra`、`persistent`、`full`。完全访问使用当前 Windows 账号的本机权限，Codex 可以联网、修改和删除该用户能访问的文件。独立任务目录只用于整理文件，无法限制完全访问的范围。不要把发信凭据或签名私钥交给其他人。
 
 1. 在 Mac 项目目录运行以下命令。首次会创建 Ed25519 签名密钥，私钥保存在 `$RELAY_DIR/sender-signing.pem`。在 Windows 启用前单独核对公钥和升级包摘要。
 
 ```sh
 export RELAY_DIR="$HOME/.home-relay"
-./home-codex sender-key
-OUT="$HOME/Downloads/Home-Codex-Upgrade-v2.zip" sh windows/upgrade.sh
-shasum -a 256 "$HOME/Downloads/Home-Codex-Upgrade-v2.zip"
+./home-agent sender-key
+OUT="$HOME/Downloads/Home-Agent-Upgrade.zip" sh windows/upgrade.sh
+shasum -a 256 "$HOME/Downloads/Home-Agent-Upgrade.zip"
 ```
 
-2. 将升级包传给家用 Windows。按 [Windows 工作端指南](skills/home-codex-relay/SKILL.md) 保留配对和数据库，停止空闲的旧工作端后启动 `Start-Full.cmd`。也可在新客户端目录显式执行 `node relay.mjs worker 工作目录 --trust-full Mac公钥`。仅此进程信任指定公钥。关闭该进程，切回原有只读启动方式即可停止受理新的签名任务。不更改 Windows 启动项或云服务。切换前请确认没有任务执行。
+2. 将升级包传给家用 Windows。按 [Windows 工作端指南](skills/home-agent-relay/SKILL.md) 保留配对和数据库，停止空闲的旧工作端后启动 `Start-Full.cmd`。也可在新客户端目录显式执行 `node relay.mjs worker 工作目录 --trust-full Mac公钥`。仅此进程信任指定公钥。关闭该进程，切回原有只读启动方式即可停止受理新的签名任务。不更改 Windows 启动项或云服务。切换前请确认没有任务执行。
 3. 在 Mac 按需运行以下命令。probe 仅验证连接、签名与 CLI 版本，不会启动推理。使用新话题发起任务，使用返回的消息 ID 查询结果。可从标准输入发送多行任务。
 
 ```sh
-./home-codex probe
-./home-codex new butterfly --model gpt-6.3-astra --persistent --access full < brief.txt
-./home-codex get 消息ID
-./home-codex follow butterfly "检查成片的帧数和循环接缝"
-./home-codex wait 新消息ID
-./home-codex new check --access read --effort high "检查当前目录"
+./home-agent probe
+./home-agent new butterfly --model gpt-6.3-astra --persistent --access full < brief.txt
+./home-agent get 消息ID
+./home-agent follow butterfly "检查成片的帧数和循环接缝"
+./home-agent wait 新消息ID
+./home-agent new check --access read --effort high "检查当前目录"
 ```
 
 - `--access read|write|full` 分别使用只读、工作区写入、完全访问。所有签名提交绑定消息 ID、时间、话题、正文和配置。旧版和未授权工作端会拒绝新协议。旧版 send/ask 沿用原先的规则，不能续接签名话题。
@@ -34,7 +61,7 @@ shasum -a 256 "$HOME/Downloads/Home-Codex-Upgrade-v2.zip"
 
 ## 先验证
 
-使用 Node.js 24 或更新版本，无第三方运行依赖。Windows 需要原生 Codex CLI 并完成登录，支持 `codex exec --ignore-user-config --json` 和 `codex exec resume`。如果只有桌面应用，先配置 CLI。命令均在解压后的程序目录执行。
+使用 Node.js 24 或更新版本，无第三方运行依赖。运行 Codex 任务时，Windows 需要原生 Codex CLI 并完成登录，支持 `codex exec --ignore-user-config --json` 和 `codex exec resume`。如果只有桌面应用，先配置 CLI。命令均在解压后的程序目录执行。
 
 - `node --test test/relay.test.mjs` 离线检查，使用临时数据库。
 - `sh test/smoke.sh` 在 Mac 或 Linux 运行真实两轮问答，消耗本机 Codex 额度。使用临时随机密钥，无需部署。
@@ -94,9 +121,9 @@ ask 自动等回复，send 只返回消息 ID。省略消息参数可以从标�
 
 ## 数据和故障恢复
 
-- AES-256-GCM 保护消息正文和回复，服务可见来源 IP、时间、大小、任务 ID 和状态。Codex 按各自账号处理明文。没有实时流式输出，Mac 需主动查询。
+- AES-256-GCM 保护消息正文和回复，服务可见来源 IP、时间、大小、任务 ID 和状态。本机 CLI 可能将明文发送给对应模型服务。没有实时流式输出，Mac 需主动查询。
 - 服务最多保存 5000 个任务，按创建时间保留约 7 天。工作端拒绝超过 24 小时的请求。两端需校准时间。单次请求上限 256 KiB，超长回复截断。
-- 同一个任务 ID 只执行一次。工作端先写执行记录再调用 Codex，重启后重传已缓存回复。执行中断时标记状态不明，不自动重跑。重发新 ID 前先核实原任务。若领取后本地数据库丢失，队列会等待原工作端，应从备份恢复。保留 home.sqlite 和本机 Codex 会话。工作端本地数据库包含历史回执和会话映射，需自行管理保留期。
+- 同一个任务 ID 只执行一次。工作端先写执行记录再调用 Agent，重启后重传已缓存回复。执行中断时标记状态不明，不自动重跑。重发新 ID 前先核实原任务。若领取后本地数据库丢失，队列会等待原工作端，应从备份恢复。保留 home.sqlite 和本机 Agent 会话。工作端本地数据库包含历史回执和会话映射，需自行管理保留期。
 
 ## Google Cloud 独立虚拟机（无需域名）
 
@@ -116,7 +143,7 @@ bash deploy/gce-verify.sh
 
 ## 本次部署的客户端
 
-Mac 上的命令为 `home-codex ask vj "消息内容"`，异步使用 `home-codex send vj "消息内容"` 和 `home-codex get 消息ID`。凭据位于 ~/.home-relay。
+Mac 上的命令为 `home-agent ask vj "消息内容"`，异步使用 `home-agent send vj "消息内容"` 和 `home-agent get 消息ID`。凭据位于 ~/.home-relay。
 
 Windows 端将 Home-Codex-Windows.zip 解压到用户本地的非同步文件夹。需要 Node.js 24+ 和已登录的 Codex CLI。
 
@@ -133,6 +160,6 @@ Windows 端将 Home-Codex-Windows.zip 解压到用户本地的非同步文件夹
 1. 在 Windows 客户端目录执行 `node remote-pair.mjs request`，把 HCR1- 开头的公开请求通过可信渠道交给 Mac 的拥有者。私钥留在 Windows。
 2. 在 Mac 上核实请求确实来自本人电脑。在仓库根目录执行 `RELAY_DIR="$HOME/.home-relay" node windows/remote-pair.mjs approve 'HCR1-...'`。只把 HCA1- 开头的加密回复交回原设备。回复有效期 30 分钟，请确认两边系统时间准确。
 3. Windows 执行 `node remote-pair.mjs accept 'HCA1-...'`。工具会用本机临时私钥解密，通过标准输入交给原有 pair.mjs，验证服务器后写入配置并删除临时私钥。执行 `node check.mjs` 核验身份。原有手动配对码仍有效，请妥善保管。
-4. 用户授权无人值守只读后，按 [Windows Skill](skills/home-codex-relay/SKILL.md) 启动进程。只读仍能读取本机用户可访问的信息。服务不能唤醒关机或休眠的电脑。
+4. 用户授权无人值守只读后，按 [Windows Skill](skills/home-agent-relay/SKILL.md) 启动进程。只读仍能读取本机用户可访问的信息。服务不能唤醒关机或休眠的电脑。
 
 仓库不含实际安装凭据。使用 windows/package.sh 重新生成不同安装包时，需同步更新分发给用户的 Skill 内的 SHA-256。

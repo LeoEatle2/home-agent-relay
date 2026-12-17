@@ -1,5 +1,5 @@
 [Unit]
-Description=Home Codex encrypted message queue
+Description=Home Agent Relay encrypted message queue
 After=network.target
 
 [Service]

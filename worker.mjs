@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
+import { AgentFailure, adapters, agentBin, runAgent } from "./agents.mjs";
 import {
 	api,
 	hash,
@@ -14,7 +15,7 @@ import {
 	validId,
 	validTopic,
 } from "./protocol.mjs";
-import { permissions, trust, verified } from "./sessions.mjs";
+import { permissions, settings, trust, verified } from "./sessions.mjs";
 
 function codexCommand() {
 	if (process.env.CODEX_BIN) {
@@ -206,9 +207,11 @@ export function worker(config, file, directory, options = {}) {
 				} catch {
 					cli = "无法启动 Codex CLI";
 				}
+				const agents = [...adapters.keys()].filter(agentBin);
+				if (cli !== "无法启动 Codex CLI") agents.unshift("codex");
 				return {
 					ok: true,
-					text: `v2 signed sessions; ${cli}; read,write,full; persistent`,
+					text: `v2 signed sessions; ${cli}; read,write,full; persistent; agents=${agents.join(",")}`,
 				};
 			}
 		}
@@ -246,10 +249,10 @@ export function worker(config, file, directory, options = {}) {
 					realpathSync(old.cwd) !== old.cwd
 				)
 					return { ok: false, text: "签名方或工作目录不匹配" };
-				profile = saved.profile;
+				profile = settings(saved.profile);
 				workdir = old.cwd;
 			}
-			permission = permissions.get(profile.access);
+			permission = profile.agent ? "native" : permissions.get(profile.access);
 			if (!permission || (old && old.sandbox !== permission))
 				return { ok: false, text: "权限不匹配" };
 		} else if (
@@ -285,7 +288,8 @@ export function worker(config, file, directory, options = {}) {
 			profile ? { session: { topic, thread, cwd: workdir, ...profile } } : {};
 		let text;
 		try {
-			text = await (options.run ?? runCodex)({
+			const run = profile?.agent ? runAgent : runCodex;
+			text = await (options.run ?? run)({
 				cwd: workdir,
 				sandbox: permission,
 				thread,
@@ -294,7 +298,7 @@ export function worker(config, file, directory, options = {}) {
 				profile,
 			});
 		} catch (err) {
-			if (err instanceof CodexFailure)
+			if (err instanceof CodexFailure || err instanceof AgentFailure)
 				return { ok: false, ...metadata(), text: err.message };
 			throw err;
 		}
@@ -324,7 +328,7 @@ export function worker(config, file, directory, options = {}) {
 		await api(config, path, { claim });
 		let result = cached;
 		if (!result) {
-			// Persist before calling Codex. After a crash the user checks the session instead of replaying a write.
+			// Persist before calling the agent. After a crash the user checks the session instead of replaying a write.
 			const first = db
 				.prepare("UPDATE receipts SET started=1 WHERE id=? AND started=0")
 				.run(job.id).changes;
@@ -339,7 +343,7 @@ export function worker(config, file, directory, options = {}) {
 					console.error("本地执行失败", printable(err.message));
 					answer = {
 						ok: false,
-						text: "Codex 执行出错，请查看 Windows 端。未自动重跑。",
+						text: "Agent 执行出错，请查看 Windows 端。未自动重跑。",
 					};
 				}
 			}

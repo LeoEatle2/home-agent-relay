@@ -8,6 +8,7 @@ import {
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { adapters } from "./agents.mjs";
 import { validTopic } from "./protocol.mjs";
 
 export const permissions = new Map([
@@ -26,11 +27,20 @@ const efforts = new Set([
 	"ultra",
 	"persistent",
 ]);
-export function settings({
-	model = "gpt-6.3-astra",
-	effort,
-	access = "full",
-} = {}) {
+export function settings({ agent = "codex", model, effort, access } = {}) {
+	if (agent !== "codex") {
+		if (!adapters.has(agent)) throw Error("未知 Agent");
+		if (
+			model !== undefined ||
+			effort !== undefined ||
+			(access !== undefined && access !== "native")
+		)
+			throw Error("该 Agent 仅使用本机默认模型与原生权限 (native)");
+		// Older Codex-only workers reject this access value before execution.
+		return { agent, access: "native" };
+	}
+	if (model === undefined) model = "gpt-6.3-astra";
+	if (access === undefined) access = "full";
 	if (
 		typeof model !== "string" ||
 		!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(model)
@@ -132,6 +142,7 @@ export function makeTask(
 		options:
 			action === "new"
 				? {
+						agent: { type: "string" },
 						model: { type: "string" },
 						effort: { type: "string" },
 						access: { type: "string" },
