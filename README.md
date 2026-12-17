@@ -2,6 +2,36 @@
 
 Mac 通过 HTTPS 发消息，Windows 主动拉取，在家用账号的本地 Codex CLI 中新建或继续指定话题，回传最终文本。两台电脑不用互联。视频和大文件另走 Drive。只支持一对设备、单队列，按入队顺序执行。没有桌面控制，也不会合并两边已有聊天记录。
 
+## v2 签名会话（已配对设备）
+
+Mac 可在每次新建会话时选择模型、推理强度和权限。仅在信任的个人设备上启用。签名任务的默认值为 `gpt-6.3-astra`、`persistent`、`full`。完全访问使用当前 Windows 账号的本机权限，Codex 可以联网、修改和删除该用户能访问的文件。独立任务目录只用于整理文件，无法限制完全访问的范围。不要把发信凭据或签名私钥交给其他人。
+
+1. 在 Mac 项目目录运行以下命令。首次会创建 Ed25519 签名密钥，私钥保存在 `$RELAY_DIR/sender-signing.pem`。在 Windows 启用前单独核对公钥和升级包摘要。
+
+```sh
+export RELAY_DIR="$HOME/.home-relay"
+./home-codex sender-key
+OUT="$HOME/Downloads/Home-Codex-Upgrade-v2.zip" sh windows/upgrade.sh
+shasum -a 256 "$HOME/Downloads/Home-Codex-Upgrade-v2.zip"
+```
+
+2. 将升级包传给家用 Windows。按 [Windows 工作端指南](skills/home-codex-relay/SKILL.md) 保留配对和数据库，停止空闲的旧工作端后启动 `Start-Full.cmd`。也可在新客户端目录显式执行 `node relay.mjs worker 工作目录 --trust-full Mac公钥`。仅此进程信任指定公钥。关闭该进程，切回原有只读启动方式即可停止受理新的签名任务。不更改 Windows 启动项或云服务。切换前请确认没有任务执行。
+3. 在 Mac 按需运行以下命令。probe 仅验证连接、签名与 CLI 版本，不会启动推理。使用新话题发起任务，使用返回的消息 ID 查询结果。可从标准输入发送多行任务。
+
+```sh
+./home-codex probe
+./home-codex new butterfly --model gpt-6.3-astra --persistent --access full < brief.txt
+./home-codex get 消息ID
+./home-codex follow butterfly "检查成片的帧数和循环接缝"
+./home-codex wait 新消息ID
+./home-codex new check --access read --effort high "检查当前目录"
+```
+
+- `--access read|write|full` 分别使用只读、工作区写入、完全访问。所有签名提交绑定消息 ID、时间、话题、正文和配置。旧版和未授权工作端会拒绝新协议。旧版 send/ask 沿用原先的规则，不能续接签名话题。
+- `--effort` 支持 default、minimal、low、medium、high、xhigh、max、ultra、persistent。`--persistent` 等于 `--effort persistent`。换用其他模型时默认沿用其推理强度，支持范围取决于 Windows CLI 和账号。不会主动回退到其他模型。持续模式取消中转客户端的一小时超时，仍受账号限额、CLI 和网络情况影响。
+- 新会话在任务根目录下创建 session-UUID 子目录。成功后 get 和 wait 在标准错误输出话题、CLI 会话 ID、目录及提交的执行参数，标准输出为回复。follow 只能使用同一签名方和保存的原配置。换权限或模型请另取话题。无法同时并行执行多个任务。中转服务按原策略仅保存约 7 天。
+- 在 Mac 或 Linux 可用 `sh test/signed-smoke.sh` 测试真实只读两轮会话。若有多个 Codex CLI，请用 CODEX_BIN 指定支持目标模型的原生程序。
+
 ## 先验证
 
 使用 Node.js 24 或更新版本，无第三方运行依赖。Windows 需要原生 Codex CLI 并完成登录，支持 `codex exec --ignore-user-config --json` 和 `codex exec resume`。如果只有桌面应用，先配置 CLI。命令均在解压后的程序目录执行。
@@ -34,12 +64,12 @@ node relay.mjs init https://relay.example.com
 
 Google Compute Engine 上建议使用带持久系统盘的 Linux VM。数据库必须持久化，不能直接放在临时容器文件系统。先核实个人项目结算、开发者抵扣金、磁盘、公网地址及出网费用。预算告警不会自动停止扣费。使用自己的域名指向 VM，准备 Node.js 和 Caddy。用以下模板前检查路径、域名和服务权限。
 
-1. 将根目录的四个 mjs 文件放到 /opt/home-relay，确保 Node 位于 /usr/bin/node。将 deploy/home-relay.service 放到 /etc/systemd/system/。
+1. 将根目录的五个 mjs 文件放到 /opt/home-relay，确保 Node 位于 /usr/bin/node。将 deploy/home-relay.service 放到 /etc/systemd/system/。
 2. 文件 server.json 仅含随机令牌的摘要。以 root 创建 /opt/home-relay/server.json，权限 0600。附带的服务模板已配置 LoadCredential。systemd 将在启动时提供只读凭据。队列在 /var/lib/home-relay。
 3. 运行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now home-relay`。用 `curl -i http://127.0.0.1:8787/next` 验证未认证请求返回 401。
 4. 将 deploy/Caddyfile 的示例域名换成真实域名，合并到 Caddy 配置并验证、重载。允许 HTTPS 以及证书验证所需端口。再次从 Mac 请求公网 /next，预期 401。
 
-## Windows 端
+## Windows 端（传统模式）
 
 使用单独的非管理员系统用户和专用工作目录。工作目录应与程序和配置分开，避免放个人文件和不受信任的项目配置。PowerShell 示例使用已创建的目录。
 
@@ -50,7 +80,7 @@ node relay.mjs worker D:\HomeTasks
 
 默认每条消息均需在此终端输入 yes，Codex 使用只读沙箱。需要无人值守对话时，加 `--auto-read`。只读仍可读取该用户可访问的信息、消耗账号额度，请先隔离敏感数据。需要改文件时用 `--write` 并逐条确认，不能与自动模式同时启用。授权的是整条 Codex 任务。关闭进程就停止收信。单次处理可加 `--once`。
 
-## Mac 端
+## Mac 端（传统模式）
 
 ```sh
 node relay.mjs ask vj "记住预览用 24 帧，先只回复收到"

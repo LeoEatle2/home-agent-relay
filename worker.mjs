@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createInterface as prompt } from "node:readline/promises";
@@ -14,6 +14,7 @@ import {
 	validId,
 	validTopic,
 } from "./protocol.mjs";
+import { permissions, trust, verified } from "./sessions.mjs";
 
 function codexCommand() {
 	if (process.env.CODEX_BIN) {
@@ -46,7 +47,24 @@ function codexCommand() {
 	throw Error("未找到 codex.exe，请指定 CODEX_BIN");
 }
 
-export async function runCodex({ cwd, sandbox, message, thread, remember }) {
+export function cliVersion() {
+	const [bin, ...args] = codexCommand();
+	const output = execFileSync(bin, [...args, "--version"], {
+		timeout: 10000,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return output.match(/codex-cli [\w.-]+/)?.[0] || "unknown";
+}
+
+export async function runCodex({
+	cwd,
+	sandbox,
+	message,
+	thread,
+	remember,
+	profile,
+}) {
 	const [bin, ...args] = codexCommand();
 	args.push(
 		"exec",
@@ -56,6 +74,11 @@ export async function runCodex({ cwd, sandbox, message, thread, remember }) {
 		sandbox,
 		"--json",
 	);
+	if (profile) {
+		args.push("--model", profile.model);
+		if (profile.effort !== "default")
+			args.push("-c", `model_reasoning_effort="${profile.effort}"`);
+	}
 	if (thread) args.push("resume", thread);
 	args.push("-");
 	const child = spawn(bin, args, {
@@ -63,7 +86,7 @@ export async function runCodex({ cwd, sandbox, message, thread, remember }) {
 		shell: false,
 		windowsHide: true,
 		stdio: ["pipe", "pipe", "pipe"],
-		timeout: 3600000,
+		timeout: profile?.effort === "persistent" ? 0 : 3600000,
 	});
 	const done = new Promise((resolve) => {
 		child.once("error", () => resolve(-1));
@@ -71,7 +94,11 @@ export async function runCodex({ cwd, sandbox, message, thread, remember }) {
 	});
 	child.stdin.on("error", () => {});
 	child.stdin.end(message);
-	child.stderr.resume();
+	let failure = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => {
+		failure = (failure + chunk).slice(-2048);
+	});
 	let reply,
 		complete = false,
 		started = false;
@@ -79,6 +106,8 @@ export async function runCodex({ cwd, sandbox, message, thread, remember }) {
 		for await (const line of createInterface({ input: child.stdout })) {
 			if (!line.trim()) continue;
 			const event = JSON.parse(line);
+			if (event.type === "turn.failed")
+				failure = String(event.error?.message || "");
 			if (event.type === "thread.started") {
 				if (!validId(event.thread_id) || (thread && thread !== event.thread_id))
 					throw Error("会话 ID 异常");
@@ -96,10 +125,21 @@ export async function runCodex({ cwd, sandbox, message, thread, remember }) {
 		child.kill();
 		throw err;
 	}
-	if ((await done) !== 0 || !started || !complete || !reply)
-		throw Error("Codex 未完成，请检查版本、登录和本地会话");
+	if ((await done) !== 0 || !started || !complete || !reply) {
+		const reason =
+			/model.*(not supported|unsupported|not found|does not exist)|reasoning.effort|invalid variant/i.test(
+				failure,
+			)
+				? "CLI 或账号不支持指定模型或推理强度，请检查版本和模型列表"
+				: /not logged in|login required|unauthorized/i.test(failure)
+					? "请检查 Windows 上的 Codex 登录状态"
+					: "Codex 未完成，请检查 Windows 上的 CLI、登录和本地会话";
+		throw new CodexFailure(reason);
+	}
 	return reply;
 }
+
+class CodexFailure extends Error {}
 
 async function approve(topic, message, sandbox) {
 	if (!process.stdin.isTTY) return false;
@@ -118,6 +158,10 @@ async function approve(topic, message, sandbox) {
 
 export function worker(config, file, directory, options = {}) {
 	const cwd = realpathSync(directory);
+	const trusted =
+		options.trustedSender === undefined ? null : trust(options.trustedSender);
+	if (trusted && (!options.auto || options.write))
+		throw Error("签名执行模式必须独立启用");
 	const sandbox = options.write ? "workspace-write" : "read-only";
 	if (options.write && options.auto) throw Error("写入模式必须在本机逐条确认");
 	const lock = new DatabaseSync(`${file}.lock.sqlite`);
@@ -131,12 +175,42 @@ export function worker(config, file, directory, options = {}) {
 	db.exec(`PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS topics (topic TEXT PRIMARY KEY, thread TEXT, cwd TEXT, sandbox TEXT);
     CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, claim TEXT, started INTEGER DEFAULT 0, result TEXT)`);
+	if (
+		!db
+			.prepare("PRAGMA table_info(topics)")
+			.all()
+			.some((c) => c.name === "session")
+	)
+		db.exec("ALTER TABLE topics ADD COLUMN session TEXT");
 	async function execute(job) {
 		let task;
 		try {
 			task = open(config, `request/${job.id}`, job.request);
 		} catch {
 			return { ok: false, text: "消息验证失败，未执行" };
+		}
+		const controlled = task?.v !== undefined;
+		if (controlled) {
+			try {
+				task = verified(trusted, job.id, task);
+			} catch {
+				return {
+					ok: false,
+					text: "拒绝签名请求，请核对 Mac 公钥、参数和工作端版本",
+				};
+			}
+			if (task.action === "probe") {
+				let cli;
+				try {
+					cli = cliVersion();
+				} catch {
+					cli = "无法启动 Codex CLI";
+				}
+				return {
+					ok: true,
+					text: `v2 signed sessions; ${cli}; read,write,full; persistent`,
+				};
+			}
 		}
 		const { topic, message, created } = task;
 		if (
@@ -149,8 +223,40 @@ export function worker(config, file, directory, options = {}) {
 			return { ok: false, text: "请求无效或超过 24 小时，未执行" };
 		}
 		const old = db.prepare("SELECT * FROM topics WHERE topic=?").get(topic);
-		if (old && (old.cwd !== cwd || old.sandbox !== sandbox)) {
-			return { ok: false, text: "工作目录或权限变化，请使用新话题" };
+		let profile,
+			workdir = cwd,
+			permission = sandbox;
+		if (controlled) {
+			if (task.action === "new") {
+				if (old)
+					return {
+						ok: false,
+						text: "话题已存在，请换名新开或使用 follow 续聊",
+					};
+				profile = task.profile;
+				workdir = join(cwd, `session-${job.id}`);
+				mkdirSync(workdir, { mode: 0o700 });
+			} else {
+				if (!old?.session)
+					return { ok: false, text: "找不到已签名的会话，请使用 new" };
+				const saved = JSON.parse(old.session);
+				if (
+					saved.owner !== options.trustedSender ||
+					dirname(old.cwd) !== cwd ||
+					realpathSync(old.cwd) !== old.cwd
+				)
+					return { ok: false, text: "签名方或工作目录不匹配" };
+				profile = saved.profile;
+				workdir = old.cwd;
+			}
+			permission = permissions.get(profile.access);
+			if (!permission || (old && old.sandbox !== permission))
+				return { ok: false, text: "权限不匹配" };
+		} else if (
+			old &&
+			(old.session || old.cwd !== cwd || old.sandbox !== sandbox)
+		) {
+			return { ok: false, text: "工作目录或权限变化，签名会话请用 follow" };
 		}
 		if (
 			!options.auto &&
@@ -158,19 +264,43 @@ export function worker(config, file, directory, options = {}) {
 		) {
 			return { ok: false, text: "Windows 端未批准" };
 		}
-		const remember = (id) =>
-			db
-				.prepare("INSERT OR IGNORE INTO topics VALUES(?,?,?,?)")
-				.run(topic, id, cwd, sandbox);
-		const text = await (options.run ?? runCodex)({
-			cwd,
-			sandbox,
-			thread: old?.thread,
-			message,
-			remember,
-		});
+		let thread = old?.thread;
+		const remember = (id) => {
+			if (thread && thread !== id) throw Error("会话 ID 不匹配");
+			if (!thread)
+				db.prepare(
+					"INSERT INTO topics(topic,thread,cwd,sandbox,session) VALUES(?,?,?,?,?)",
+				).run(
+					topic,
+					id,
+					workdir,
+					permission,
+					profile
+						? JSON.stringify({ owner: options.trustedSender, profile })
+						: null,
+				);
+			thread = id;
+		};
+		const metadata = () =>
+			profile ? { session: { topic, thread, cwd: workdir, ...profile } } : {};
+		let text;
+		try {
+			text = await (options.run ?? runCodex)({
+				cwd: workdir,
+				sandbox: permission,
+				thread,
+				message,
+				remember,
+				profile,
+			});
+		} catch (err) {
+			if (err instanceof CodexFailure)
+				return { ok: false, ...metadata(), text: err.message };
+			throw err;
+		}
 		return {
 			ok: true,
+			...metadata(),
 			text:
 				Buffer.byteLength(JSON.stringify(text)) > 160000
 					? `${text.slice(0, 24000)}\n[回复过长，已截断]`

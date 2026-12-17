@@ -7,6 +7,15 @@ description: 在家用 Windows 上安装、配对、启动和诊断 Home Codex R
 
 使用 Windows 原生 PowerShell、普通用户和这台机器自己的 Codex 登录。Mac 主动发任务并查询回复，Windows 轮询取件并在本机执行。只有同名话题会恢复同一个 CLI 会话。它不会同步整个桌面聊天记录，也不会自动向另一端发起新任务。
 
+## 已配对用户升级至 v2
+
+当用户要求由指定 Mac 远程选择模型、持续模式和完全访问时，优先使用已配对的升级流程。无需重新配对，也无需在 Windows 输入配对码。
+
+1. 使用用户提供的私有 Home-Codex-Upgrade-v2.zip，核对独立取得的 SHA-256 和 Start-Full.cmd 中的 SENDER 公钥。解压到 %LOCALAPPDATA%\HomeCodexRelay\client-v2，保留已有 home.json、home.sqlite 和旧客户端。确认 Node.js 24+、Codex 登录和模型支持情况。旧 CLI 可能看不到 gpt-6.3-astra。可用 CODEX_BIN 指定已验证的新版 CLI。
+2. 从新目录运行 node check.mjs。检查旧进程的完整命令行及子进程，确认空闲后只停止本用户的旧中转工作端。避免停止其他 Node 或 Codex 进程。Windows 已运行对应公钥的新版时不要重复启动。
+3. 经用户授权，使用当前普通用户在可见的独立窗口启动 Start-Full.cmd 并保持运行，核实工作端进程存在。无需管理员权限。不要安装隐藏服务或修改系统安全设置。关闭工作端即可停止接收新请求。
+4. 回报 CLI 版本、工作端进程和公钥。让 Mac 运行 home-codex probe 确认，再发签名任务。新建会话默认完全访问，能够修改该账号有权操作的文件。新目录只是文件组织方式。
+
 ## 安装与检查
 
 1. 找到与本文件一起提供的 `Home-Codex-Windows.zip`。运行 `Get-FileHash -Algorithm SHA256 -LiteralPath $zip`，应为 `cb4482f15d4fd60d8be966bb62d36013a43eaf51062cf3a275d77debbc6ec511`。不一致时暂停，核对包的来源及版本。

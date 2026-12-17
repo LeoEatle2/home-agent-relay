@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+export RELAY_DIR="${RELAY_DIR:-$HOME/.home-relay}"
+case "${1:-}" in
+  send|ask|get|wait|new|follow|probe|sender-key) exec node "$(dirname "$(realpath "$0")")/relay.mjs" "$@" ;;
+  *) echo 'home-codex new TOPIC [--model MODEL] [--effort LEVEL | --persistent] [--access read|write|full] [TEXT] | follow TOPIC [TEXT] | get|wait ID | probe | sender-key' >&2; exit 1 ;;
+esac

@@ -12,6 +12,7 @@ import {
 	validTopic,
 } from "./protocol.mjs";
 import { relay } from "./server.mjs";
+import { makeTask, publicId, senderKey, signed } from "./sessions.mjs";
 import { worker } from "./worker.mjs";
 
 const [command, arg, ...rest] = process.argv.slice(2);
@@ -28,7 +29,9 @@ const config = (role) =>
 	);
 
 async function main() {
-	if (command === "init") {
+	if (command === "sender-key") {
+		console.log(publicId(senderKey(dir, true)));
+	} else if (command === "init") {
 		init(dir, arg);
 		console.log("配置已生成，请单独分发：", dir);
 	} else if (command === "server") {
@@ -50,18 +53,34 @@ async function main() {
 			() => console.log("中转服务已启动", server.address()),
 		);
 	} else if (command === "worker") {
+		const pos = rest.indexOf("--trust-full");
+		let trustedSender;
+		if (pos !== -1) {
+			trustedSender = rest.splice(pos, 2)[1];
+			if (!trustedSender || rest.some((v) => v !== "--once"))
+				throw Error("请单独使用 --trust-full MAC公钥");
+		}
 		if (
 			!arg ||
 			rest.some((x) => !["--once", "--auto-read", "--write"].includes(x))
 		)
 			throw Error("请指定工作目录和有效选项");
-		const auto = rest.includes("--auto-read");
+		const auto = !!trustedSender || rest.includes("--auto-read");
 		if (!auto && !process.stdin.isTTY) throw Error("逐条确认需要交互终端");
 		const w = worker(config("home"), join(dir, "home.sqlite"), arg, {
 			auto,
 			write: rest.includes("--write"),
+			trustedSender,
 		});
-		console.log("工作端已启动", resolve(arg), auto ? "自动只读" : "逐条确认");
+		console.log(
+			"工作端已启动",
+			resolve(arg),
+			trustedSender
+				? `授权签名 Mac 请求完全访问：${trustedSender}`
+				: auto
+					? "自动只读"
+					: "逐条确认",
+		);
 		try {
 			if (rest.includes("--once")) return await w.step();
 			while (true) {
@@ -75,10 +94,23 @@ async function main() {
 		} finally {
 			w.close();
 		}
-	} else if (["send", "ask", "get", "wait"].includes(command)) {
+	} else if (
+		["send", "ask", "get", "wait", "new", "follow", "probe"].includes(command)
+	) {
 		const c = config("sender");
 		let id = arg;
-		if (command === "send" || command === "ask") {
+		if (["new", "follow", "probe"].includes(command)) {
+			id = randomUUID();
+			const task = makeTask(command, arg, rest);
+			const request = seal(
+				c,
+				`request/${id}`,
+				signed(senderKey(dir), id, task),
+			);
+			console.error("消息 ID", id);
+			await api(c, `/jobs/${id}`, { request });
+			if (command !== "probe") return console.log(id);
+		} else if (command === "send" || command === "ask") {
 			const message = rest.length ? rest.join(" ") : readFileSync(0, "utf8");
 			if (!validTopic(arg) || !message.trim()) throw Error("请指定话题和消息");
 			id = randomUUID();
@@ -97,6 +129,8 @@ async function main() {
 			const { status, result } = await api(c, `/jobs/${id}`);
 			if (result) {
 				const reply = open(c, `result/${id}`, result);
+				if (reply.session)
+					console.error(printable(JSON.stringify(reply.session)));
 				console.log(printable(reply.text));
 				if (!reply.ok) process.exitCode = 2;
 				return;
@@ -107,7 +141,7 @@ async function main() {
 		throw Error(`等待超时，任务未取消。继续查询：node relay.mjs wait ${id}`);
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write] | send/ask TOPIC [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY] | sender-key | probe | new TOPIC [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full] [TEXT] | follow TOPIC [TEXT] | send/ask TOPIC [TEXT] | get/wait ID",
 		);
 	}
 }

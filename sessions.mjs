@@ -1,0 +1,149 @@
+import {
+	createPrivateKey,
+	createPublicKey,
+	generateKeyPairSync,
+	sign,
+	verify,
+} from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { validTopic } from "./protocol.mjs";
+
+export const permissions = new Map([
+	["read", "read-only"],
+	["write", "workspace-write"],
+	["full", "danger-full-access"],
+]);
+const efforts = new Set([
+	"default",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"ultra",
+	"persistent",
+]);
+export function settings({
+	model = "gpt-6.3-astra",
+	effort,
+	access = "full",
+} = {}) {
+	if (
+		typeof model !== "string" ||
+		!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(model)
+	)
+		throw Error("无效的模型名称");
+	effort ??= model === "gpt-6.3-astra" ? "persistent" : "default";
+	if (!efforts.has(effort) || !permissions.has(access))
+		throw Error("无效的推理强度或权限");
+	return { model, effort, access };
+}
+
+export function senderKey(dir, create = false) {
+	const path = join(dir, "sender-signing.pem");
+	if (create && !existsSync(path)) {
+		const { privateKey } = generateKeyPairSync("ed25519");
+		writeFileSync(path, privateKey.export({ format: "pem", type: "pkcs8" }), {
+			flag: "wx",
+			mode: 0o600,
+		});
+	}
+	return createPrivateKey(readFileSync(path));
+}
+export function publicId(privateKey) {
+	return createPublicKey(privateKey).export({ format: "jwk" }).x;
+}
+export function trust(id) {
+	if (typeof id !== "string" || !/^[\w-]{43}$/.test(id))
+		throw Error("请指定 Mac 签名公钥");
+	const key = createPublicKey({
+		key: { kty: "OKP", crv: "Ed25519", x: id },
+		format: "jwk",
+	});
+	if (key.export({ format: "jwk" }).x !== id) throw Error("Mac 公钥格式不正确");
+	return key;
+}
+
+// Keep the prompt inside the signed body. V1 workers reject envelopes without a message.
+const bytes = (id, body) => Buffer.from(`home-codex/session/v2/${id}/${body}`);
+export function signed(key, id, task) {
+	const body = JSON.stringify(task);
+	return {
+		v: 2,
+		body,
+		signature: sign(null, bytes(id, body), key).toString("base64url"),
+	};
+}
+export function verified(key, id, envelope) {
+	if (
+		!key ||
+		envelope?.v !== 2 ||
+		typeof envelope.body !== "string" ||
+		typeof envelope.signature !== "string" ||
+		!verify(
+			null,
+			bytes(id, envelope.body),
+			key,
+			Buffer.from(envelope.signature, "base64url"),
+		)
+	)
+		throw Error("未启用签名任务或签名无效");
+	const task = JSON.parse(envelope.body);
+	if (
+		!Number.isSafeInteger(task.created) ||
+		Math.abs(Date.now() - task.created) > 86400000
+	)
+		throw Error("消息过期");
+	if (task.action === "probe") return task;
+	if (
+		!validTopic(task.topic) ||
+		typeof task.message !== "string" ||
+		!task.message.trim()
+	)
+		throw Error("缺少话题或消息");
+	if (
+		task.action === "new" &&
+		task.profile &&
+		typeof task.profile === "object" &&
+		!Array.isArray(task.profile)
+	) {
+		task.profile = settings(task.profile);
+	} else if (task.action !== "follow" || task.profile !== undefined)
+		throw Error("请通过 new 新建会话，follow 不能覆盖会话配置");
+	return task;
+}
+
+export function makeTask(
+	action,
+	topic,
+	args,
+	stdin = () => readFileSync(0, "utf8"),
+) {
+	const created = Date.now();
+	if (action === "probe") return { action, created };
+	if (!validTopic(topic))
+		throw Error("请提供话题名，支持中英文、数字、下划线与短横线");
+	const { values, positionals } = parseArgs({
+		args,
+		allowPositionals: true,
+		options:
+			action === "new"
+				? {
+						model: { type: "string" },
+						effort: { type: "string" },
+						access: { type: "string" },
+						persistent: { type: "boolean" },
+					}
+				: {},
+	});
+	if (values.persistent && values.effort)
+		throw Error("请只指定 --effort 或 --persistent");
+	if (values.persistent) values.effort = "persistent";
+	const profile = action === "new" ? settings(values) : undefined;
+	const message = positionals.length ? positionals.join(" ") : stdin();
+	if (!message.trim()) throw Error("请提供任务内容");
+	return { action, topic, message, profile, created };
+}

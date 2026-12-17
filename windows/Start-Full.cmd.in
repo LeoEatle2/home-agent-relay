@@ -1,0 +1,25 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+title Home Codex Relay - signed full access
+set "RELAY_DIR=%LOCALAPPDATA%\HomeCodexRelay"
+set "TASK_DIR=%USERPROFILE%\HomeCodexTasks"
+set "SENDER=__PUBLIC_KEY__"
+echo This worker accepts signed FULL ACCESS tasks from this Mac:
+echo %SENDER%
+echo Stop with Ctrl+C. No administrator account or startup service is needed.
+if not exist "%RELAY_DIR%\home.json" (
+  echo Existing pairing missing. Use the original installer first.
+  goto done
+)
+node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 24 ? 0 : 1)"
+if errorlevel 1 (
+  echo Install Node.js 24 or newer.
+  goto done
+)
+node check.mjs
+if errorlevel 1 goto done
+if not exist "%TASK_DIR%" mkdir "%TASK_DIR%"
+node relay.mjs worker "%TASK_DIR%" --trust-full "%SENDER%"
+:done
+pause

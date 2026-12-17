@@ -23,9 +23,11 @@ async function fixture(t) {
 		h = { ...read("home"), url };
 	const file = join(dir, "local.sqlite");
 	let w;
-	t.after(() => {
+	t.after(async () => {
 		w?.close();
+		const closed = once(server, "close");
 		server.close();
+		await closed;
 		rmSync(dir, { recursive: true, force: true });
 	});
 	function start(options = {}) {
@@ -144,4 +146,213 @@ test("interrupted execution is not repeated and cached answers can be sent again
 	assert.match((await result(id)).text, /中断/);
 	assert.equal((await result(id2)).text, "cached");
 	assert.equal(count, 0);
+});
+
+import { generateKeyPairSync } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import {
+	makeTask,
+	publicId,
+	settings,
+	signed,
+	trust,
+	verified,
+} from "../sessions.mjs";
+
+test("only signed requests from the selected Mac can create or resume a full session", async (t) => {
+	const { s, start, result, enqueue, file } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const other = generateKeyPairSync("ed25519").privateKey;
+	const trustedSender = publicId(key);
+	const calls = [];
+	const run = async (opts) => {
+		calls.push(opts);
+		opts.remember(opts.thread || randomUUID());
+		return "done";
+	};
+	async function processTask(task, options = {}, signer = key) {
+		const id = randomUUID();
+		const envelope = signed(signer, id, task);
+		const request = seal(s, `request/${id}`, envelope);
+		await api(s, `/jobs/${id}`, { request });
+		await start({ run, trustedSender, ...options }).step();
+		return result(id);
+	}
+	const fresh = makeTask("new", "蝴蝶", ["make it"]);
+	const next = makeTask("follow", "蝴蝶", ["continue"]);
+	const v1db = new DatabaseSync(file);
+	v1db.exec(
+		"CREATE TABLE topics (topic TEXT PRIMARY KEY, thread TEXT, cwd TEXT, sandbox TEXT)",
+	);
+	v1db.close();
+	assert.equal(
+		(await processTask(fresh, { trustedSender: undefined })).ok,
+		false,
+	);
+	assert.equal((await processTask(fresh, {}, other)).ok, false);
+	const created = await processTask(fresh);
+	assert.equal(created.ok, true);
+	assert.deepEqual(calls[0].profile, {
+		model: "gpt-6.3-astra",
+		access: "full",
+		effort: "persistent",
+	});
+	assert.equal(calls[0].sandbox, "danger-full-access");
+	assert.equal(calls[0].thread, undefined);
+	assert.equal((await processTask(fresh)).ok, false);
+	assert.equal((await processTask(next, {}, other)).ok, false);
+	const legacy = await enqueue("蝴蝶", "unsigned");
+	await start({ run, trustedSender }).step();
+	assert.equal((await result(legacy)).ok, false);
+	assert.equal(
+		(await processTask({ ...next, profile: fresh.profile })).ok,
+		false,
+	);
+	assert.equal(
+		(await processTask(next, { trustedSender: publicId(other) }, other)).ok,
+		false,
+	);
+	assert.equal((await processTask({ ...next, created: 0 })).ok, false);
+	assert.equal(calls.length, 1);
+	const resumed = await processTask(next);
+	assert.deepEqual(created.session, resumed.session);
+	assert.equal(resumed.session.thread, calls[1].thread);
+	assert.equal(calls[0].cwd, calls[1].cwd);
+	assert.deepEqual(calls[0].profile, calls[1].profile);
+	const b = await processTask(
+		makeTask("new", "beta", [
+			"--access",
+			"write",
+			"--effort",
+			"high",
+			"--model",
+			"gpt-6.2-astra",
+			"generate",
+		]),
+	);
+	assert.equal(b.session.model, "gpt-6.2-astra");
+	assert.notEqual(b.session.thread, created.session.thread);
+	assert.notEqual(b.session.cwd, created.session.cwd);
+	assert.equal(calls[2].sandbox, "workspace-write");
+});
+
+test("bound signatures, model argument validation and explicit access", () => {
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const pub = trust(publicId(key));
+	const id = randomUUID();
+	const task = makeTask(
+		"new",
+		"topic",
+		["--access", "read", "--persistent"],
+		() => "hello",
+	);
+	const env = signed(key, id, task);
+	assert.equal(verified(pub, id, env).profile.access, "read");
+	assert.throws(() => verified(pub, randomUUID(), env));
+	assert.throws(() =>
+		verified(pub, id, { ...env, body: env.body.replace('"read"', '"full"') }),
+	);
+	assert.throws(() =>
+		makeTask("new", "topic", ["--persistent", "--effort", "high", "task"]),
+	);
+	assert.throws(() =>
+		makeTask("follow", "topic", ["--access", "full", "task"]),
+	);
+	assert.throws(() => settings({ model: "--config" }));
+	assert.throws(() => settings({ effort: "persistent; run command" }));
+	assert.throws(() => settings({ access: "unknown" }));
+});
+
+test("actual child process receives full access flags on both turns; prompt stays on stdin", async (t) => {
+	const { dir, s, start, result } = await fixture(t);
+	const old = process.env.CODEX_BIN;
+	process.env.CODEX_BIN = join(dir, "fake.mjs");
+	t.after(() => {
+		if (old) process.env.CODEX_BIN = old;
+		else delete process.env.CODEX_BIN;
+	});
+	const thread = randomUUID();
+	writeFileSync(
+		process.env.CODEX_BIN,
+		`
+ import {readFileSync} from 'node:fs'
+ const emit=v=>console.log(JSON.stringify(v))
+ emit({type:"thread.started",thread_id:"${thread}"})
+ emit({type:"item.completed",item:{type:"agent_message",text:JSON.stringify([process.argv.slice(2),readFileSync(0,'utf8')])}})
+ emit({type:"turn.completed"})
+ `,
+	);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	for (const action of ["new", "follow"]) {
+		const id = randomUUID();
+		const message = "hello $(echo ignored)";
+		const request = seal(
+			s,
+			`request/${id}`,
+			signed(key, id, makeTask(action, "render", [message])),
+		);
+		await api(s, `/jobs/${id}`, { request });
+		await start({ trustedSender: publicId(key) }).step();
+		const answer = await result(id);
+		assert.equal(answer.ok, true);
+		const [args, input] = JSON.parse(answer.text);
+		assert.equal(input, message);
+		assert.equal(args[args.indexOf("--sandbox") + 1], "danger-full-access");
+		assert.equal(args[args.indexOf("--model") + 1], "gpt-6.3-astra");
+		assert.equal(
+			args[args.indexOf("-c") + 1],
+			'model_reasoning_effort="persistent"',
+		);
+		assert.equal(args.includes("resume"), action === "follow");
+		if (action === "follow") assert.equal(args.at(-2), thread);
+		assert.equal(args.at(-1), "-");
+	}
+});
+
+import { execFile } from "node:child_process";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
+
+test("sender CLI and worker CLI round trip with signed probe and fresh topic", async (t) => {
+	const { s, h, dir } = await fixture(t);
+	const relayPath = resolve("relay.mjs");
+	const env = {
+		...process.env,
+		RELAY_DIR: join(dir, "keys"),
+		CODEX_BIN: join(dir, "fixture cli.mjs"),
+	};
+	const cli = (...args) =>
+		promisify(execFile)(process.execPath, [relayPath, ...args], {
+			env,
+			cwd: dir,
+			timeout: 12000,
+		});
+	writeFileSync(
+		env.CODEX_BIN,
+		`
+ if(process.argv.includes('--version')) console.log("codex-cli 0.178.0")
+ else {
+  console.log(JSON.stringify({type:"thread.started",thread_id:"${randomUUID()}"}))
+  console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"handled"}}))
+  console.log(JSON.stringify({type:"turn.completed"}))
+ }
+ `,
+	);
+	for (const [role, config] of Object.entries({ sender: s, home: h }))
+		writeFileSync(join(env.RELAY_DIR, `${role}.json`), JSON.stringify(config));
+	const pub = (await cli("sender-key")).stdout.trim();
+	assert.equal((await cli("sender-key")).stdout.trim(), pub);
+	const step = () => cli("worker", dir, "--trust-full", pub, "--once");
+	const probe = cli("probe");
+	for (let i = 0; i < 100; i++) {
+		if (await api(h, "/next")) break;
+		await new Promise((r) => setTimeout(r, 40));
+	}
+	await step();
+	assert.match((await probe).stdout, /v2 signed sessions; codex-cli 0.178.0/);
+	const id = (await cli("new", "VJ", "test")).stdout.trim();
+	await step();
+	const result = await cli("get", id);
+	assert.equal(result.stdout.trim(), "handled");
+	assert.equal(JSON.parse(result.stderr).access, "full");
 });
