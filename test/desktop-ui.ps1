@@ -1,27 +1,29 @@
-# Local Windows Forms fixture. This never opens a real chat or sends a network request.
+# Local WPF fixture. This never opens a real chat or sends a network request.
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-$form = New-Object System.Windows.Forms.Form
-$form.Text = 'Home Agent Relay UI test'
+Add-Type -AssemblyName PresentationFramework
+$form = New-Object System.Windows.Window
+$form.Title = 'Home Agent Relay UI test'
 $form.Width = 700
 $form.Height = 540
-function Control([string]$type,[string]$title,[int]$y) {
-  $c = New-Object ("System.Windows.Forms." + $type)
-  $c.Text = $title
-  $c.SetBounds(10,$y,640,35)
-  $form.Controls.Add($c)
+$panel = New-Object System.Windows.Controls.StackPanel
+$form.Content = $panel
+function Control([string]$type,[string]$title) {
+  $c = New-Object ("System.Windows.Controls." + $type)
+  if ($type -eq "Button") { $c.Content = $title } else { $c.Text = $title }
+  $c.Height = 35
+  [void]$panel.Children.Add($c)
   return $c
 }
-$new = Control Button 'New chat' 10
-$box = Control TextBox '' 55
-$box.AccessibleName = 'Message'
-$box.Multiline = $true
+$new = Control Button 'New chat'
+$box = Control TextBox ''
+[System.Windows.Automation.AutomationProperties]::SetName($box, 'Message')
+$box.AcceptsReturn = $true
 $box.Height = 130
-$send = Control Button 'Send' 200
-$first = Control Label 'First' 245
-$reply = Control Label 'Response' 290
-$last = Control Label 'Last' 335
-$tag = Control Label 'No conversation' 380
+$send = Control Button 'Send'
+$first = Control TextBlock 'First'
+$reply = Control TextBlock 'Response'
+$last = Control TextBlock 'Last'
+$tag = Control TextBlock 'No conversation'
 $script:turn = 0
 $new.Add_Click({$script:turn=0; $tag.Text='New conversation'})
 $send.Add_Click({
@@ -34,5 +36,5 @@ $send.Add_Click({
   $last.Text=$Matches[2]
   $box.Clear()
 })
-$form.Add_Shown({ [Console]::WriteLine("ready") })
+$form.Add_ContentRendered({ [Console]::WriteLine("ready") })
 [void]$form.ShowDialog()
