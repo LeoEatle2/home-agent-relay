@@ -141,7 +141,7 @@ export function worker(config, file, directory, options = {}) {
 			];
 			return {
 				ok: true,
-				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}`,
+				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
@@ -162,13 +162,13 @@ export function worker(config, file, directory, options = {}) {
 			workdir = cwd,
 			permission = sandbox;
 		if (controlled) {
-			if (task.action === "new") {
+			if (task.action === "new" || (task.action === "chat" && !old)) {
 				if (old)
 					return {
 						ok: false,
 						text: "话题已存在，请换名新开或使用 follow 续聊",
 					};
-				profile = task.profile;
+				profile = settings(task.profile);
 				if (!task.desktopOnly && (!profile.agent || profile.agent === "kimi"))
 					transport = "cli";
 				workdir = join(cwd, `session-${job.id}`);
@@ -191,6 +191,17 @@ export function worker(config, file, directory, options = {}) {
 
 				transport = saved.transport;
 				profile = settings(saved.profile);
+				if (task.action === "chat") {
+					const current = { agent: "codex", ...profile };
+					if (
+						!old.thread ||
+						Object.entries(task.profile).some(([k, v]) => current[k] !== v)
+					)
+						return {
+							ok: false,
+							text: "原话题的会话或配置不匹配，未发送。请沿用原配置或换话题。",
+						};
+				}
 				workdir = old.cwd;
 			}
 			permission = profile.agent ? "native" : permissions.get(profile.access);
@@ -234,6 +245,9 @@ export function worker(config, file, directory, options = {}) {
 				? {
 						session: {
 							topic,
+							...(task?.action === "chat"
+								? { decision: old ? "follow" : "new" }
+								: {}),
 							display,
 							thread,
 							cwd: workdir,

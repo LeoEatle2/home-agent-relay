@@ -939,3 +939,53 @@ test("a desktop without indexed turns keeps its window until its reply", async (
 		["A", "B"],
 	);
 });
+
+test("chat chooses locally at execution, preserves identity after restart and rejects conflicting options", async (t) => {
+	const { s, start, result } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const enqueue = async (topic, args) => {
+		const id = randomUUID();
+		const task = makeTask("chat", topic, args);
+		await api(s, `/jobs/${id}`, {
+			request: seal(s, `request/${id}`, signed(key, id, task)),
+		});
+		return id;
+	};
+	const calls = [];
+	const run = async (opts) => {
+		calls.push(opts);
+		opts.remember(opts.thread ?? randomUUID());
+		return "ok";
+	};
+	const opts = { run, trustedSender: publicId(key) };
+	const w = start(opts);
+	const a = await enqueue("alpha", ["--access", "read", "first"]);
+	const b = await enqueue("alpha", ["second"]);
+	const c = await enqueue("beta", ["--agent", "kimi", "first"]);
+	await w.poll();
+	await w.drain();
+	const first = (await result(a)).session;
+	assert.equal(first.decision, "new");
+	assert.equal(first.access, "read");
+	assert.equal((await api(s, `/jobs/${b}`)).status, "queued");
+	const kimi = (await result(c)).session;
+	assert.equal(kimi.agent, "kimi");
+	assert.notEqual(kimi.thread, first.thread);
+	const w2 = start(opts);
+	const d = await enqueue("beta", ["second"]);
+	await w2.poll();
+	await w2.drain();
+	assert.deepEqual((await result(b)).session, { ...first, decision: "follow" });
+	assert.deepEqual((await result(d)).session, { ...kimi, decision: "follow" });
+	for (const args of [
+		["--access", "full"],
+		["--agent", "kimi"],
+		["--effort", "high"],
+	]) {
+		const bad = await enqueue("alpha", [...args, "no"]);
+		await w2.step();
+		assert.equal((await result(bad)).ok, false);
+	}
+	assert.equal(calls.length, 4);
+	assert.throws(() => makeTask("chat", "alpha", ["--desktop", "bad"]));
+});

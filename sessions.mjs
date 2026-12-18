@@ -92,7 +92,8 @@ export function trust(id) {
 // Keep the prompt inside the signed body. V1 workers reject envelopes without a message.
 // A v2 worker ignores unknown profile fields. Bind the transport to the
 // signature version so a rollback can never send desktop prompts to exec.
-const version = (action) => (["new", "follow"].includes(action) ? 4 : 2);
+const version = (action) =>
+	["new", "follow", "chat"].includes(action) ? 4 : 2;
 const bytes = (v, id, body) =>
 	Buffer.from(`home-codex/session/v${v}/${id}/${body}`);
 export function signed(key, id, task) {
@@ -127,6 +128,8 @@ export function verified(key, id, envelope) {
 		Math.abs(Date.now() - task.created) > 86400000
 	)
 		throw Error("消息过期");
+	if (task.action === "chat" && (legacyDesktop || task.desktopOnly))
+		throw Error("chat 需要支持自动选择会话的工作端");
 	if (task.action === "probe") return task;
 	if (task.action === "parallel")
 		return { ...task, limit: parseParallel(task.limit) };
@@ -137,12 +140,19 @@ export function verified(key, id, envelope) {
 	)
 		throw Error("缺少话题或消息");
 	if (
-		task.action === "new" &&
+		(task.action === "new" || task.action === "chat") &&
 		task.profile &&
 		typeof task.profile === "object" &&
 		!Array.isArray(task.profile)
 	) {
-		task.profile = settings(task.profile);
+		const normalized = settings(task.profile);
+		if (task.action === "new") task.profile = normalized;
+		else if (
+			Object.keys(task.profile).some(
+				(k) => !["agent", "model", "access", "effort"].includes(k),
+			)
+		)
+			throw Error("未知会话参数");
 	} else if (task.action !== "follow" || task.profile !== undefined)
 		throw Error("请通过 new 新建会话，follow 不能覆盖会话配置");
 	return { ...task, desktopOnly: legacyDesktop };
@@ -166,7 +176,7 @@ export function makeTask(
 		args,
 		allowPositionals: true,
 		options:
-			action === "new"
+			action === "new" || action === "chat"
 				? {
 						desktop: { type: "boolean" },
 						agent: { type: "string" },
@@ -180,7 +190,15 @@ export function makeTask(
 	if (values.persistent && values.effort)
 		throw Error("请只指定 --effort 或 --persistent");
 	if (values.persistent) values.effort = "persistent";
-	const profile = action === "new" ? settings(values) : undefined;
+	if (action === "chat" && values.desktop)
+		throw Error("桌面模式请使用 new 或 follow");
+	let profile;
+	if (action === "new") profile = settings(values);
+	if (action === "chat") {
+		delete values.persistent;
+		settings(values);
+		profile = values;
+	}
 	const message = positionals.length ? positionals.join(" ") : stdin();
 	if (!message.trim()) throw Error("请提供任务内容");
 	return {

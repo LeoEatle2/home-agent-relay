@@ -2,6 +2,15 @@
 
 v4 将 Mac 的签名请求交给家里 Windows。Codex 和 Kimi Code 默认在本机 CLI 执行，桌面负责展示。不同话题使用独立目录、默认不限并发，同一话题按顺序执行。Claude、Antigravity、Qoder 仍使用桌面适配器。无需更换云端服务或重新配对。
 
+## 由 Windows 选择会话
+
+当 `home-agent probe` 返回 `chat=auto`，默认使用 `chat`。Mac 只传话题、消息和明确指定的选项。Windows 在轮到这条消息执行时查本地记录，首次创建，以后沿用会话、目录、Agent 和权限。回执中的 `decision` 表示 new 或 follow。按话题精确匹配，不猜测其他话题。参数冲突时停止，换新话题可另开对话。
+
+```sh
+home-agent chat butterfly --agent kimi "设计机械蝴蝶"
+home-agent chat butterfly "把翅膀改为红色"
+```
+
 ## 新建与续聊
 
 ```sh
