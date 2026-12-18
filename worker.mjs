@@ -3,7 +3,12 @@ import { dirname, join } from "node:path";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
 import { cliAgents, runCli } from "./cli.mjs";
-import { AgentFailure, desktopAgents, runDesktop } from "./desktop.mjs";
+import {
+	AgentFailure,
+	desktopActivity,
+	desktopAgents,
+	runDesktop,
+} from "./desktop.mjs";
 import {
 	api,
 	hash,
@@ -129,13 +134,14 @@ export function worker(config, file, directory, options = {}) {
 		}
 		if (controlled && task.action === "probe") {
 			const [windows, cli] = await Promise.all([desktopAgents(), cliAgents()]);
+			const { waiting, background } = desktopActivity();
 			const routes = [
 				...cli.map((s) => s.split("@")[0]),
 				...windows.filter((name) => !["codex", "kimi"].includes(name)),
 			];
 			return {
 				ok: true,
-				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}`,
+				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };

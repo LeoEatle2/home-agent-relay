@@ -133,7 +133,45 @@ export function desktopTurn(
 
 // A single foreground client must never be driven by two workers at once.
 const pending = new Map();
-export async function runDesktop(opts, driver = windows) {
+let waiting = 0;
+let background = 0;
+export function desktopActivity() {
+	return { waiting, background };
+}
+async function lockWindow(agent, link = false) {
+	const previous = pending.get(agent);
+	const slot = Promise.withResolvers();
+	pending.set(agent, { promise: slot.promise, link });
+	if (previous) {
+		if (!link) waiting++;
+		await previous.promise;
+		if (!link) waiting--;
+	}
+	return () => {
+		slot.resolve();
+		if (pending.get(agent)?.promise === slot.promise) pending.delete(agent);
+	};
+}
+
+// A CLI deep link must not switch away from a composer during UI submission.
+// CLI inference never waits for the desktop.
+export async function openCodexThread(show) {
+	if (pending.get("codex")?.link === false) return "manual";
+	const release = await lockWindow("codex", true);
+	try {
+		return await show();
+	} finally {
+		release();
+	}
+}
+
+export async function runDesktop(
+	opts,
+	driver = windows,
+	history = driver === windows
+		? { thread: codexThread, turn: desktopTurn }
+		: undefined,
+) {
 	const { topic, jobId, cwd, message, thread, remember, profile } = opts;
 	const agent = profile?.agent ?? "codex";
 	if (
@@ -152,20 +190,16 @@ export async function runDesktop(opts, driver = windows) {
 		throw new AgentFailure(
 			"当前桌面适配只接受完全访问、gpt-6.3-astra 和 persistent 或 high，不能保证其他参数",
 		);
-	const previous = pending.get(agent) ?? Promise.resolve();
-	const slot = Promise.withResolvers();
-	pending.set(agent, slot.promise);
-	await previous;
+	const release = await lockWindow(agent);
+	const index = agent === "codex" ? history : undefined;
+	let detached = false;
 	try {
 		const id = thread ?? randomUUID();
 		const req = {
 			action: thread ? "follow" : "new",
 			agent,
 			processes: clients.get(agent),
-			nativeId:
-				agent === "codex" && thread && driver === windows
-					? codexThread(id)
-					: undefined,
+			nativeId: thread ? index?.thread(id) : undefined,
 			topic,
 			cwd,
 			message,
@@ -179,14 +213,25 @@ export async function runDesktop(opts, driver = windows) {
 		remember(id);
 		let lastBusy = Date.now();
 		for (;;) {
-			if (agent === "codex" && driver === windows) {
-				req.nativeId ??= codexThread(id);
-				const turn = desktopTurn(req.nativeId, jobId);
+			if (index) {
+				req.nativeId ??= index.thread(id);
+				const turn = req.nativeId && index.turn(req.nativeId, jobId);
 				if (turn?.failed)
 					throw new AgentFailure("桌面端报告该轮失败或中断，未重发");
 				if (turn?.text) return turn.text;
-				if (turn?.busy) {
-					lastBusy = Date.now();
+				// Only release after matching BOTH the native thread and this turn.
+				// The next task may change the window. Never read its UI as our result.
+				if (turn?.busy && !detached) {
+					detached = true;
+					background++;
+					release();
+				}
+				if (detached) {
+					if (turn?.busy) lastBusy = Date.now();
+					if (Date.now() - lastBusy > 120000)
+						throw new AgentFailure(
+							"两分钟内未能读取已确认的 Codex 会话，请检查原会话。未取消或重发",
+						);
 					await new Promise((r) => setTimeout(r, 3000));
 					continue;
 				}
@@ -211,7 +256,7 @@ export async function runDesktop(opts, driver = windows) {
 			await new Promise((r) => setTimeout(r, 3000));
 		}
 	} finally {
-		slot.resolve();
-		if (pending.get(agent) === slot.promise) pending.delete(agent);
+		if (detached) background--;
+		else release();
 	}
 }

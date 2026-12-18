@@ -167,7 +167,8 @@ public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPt
     }
     Start-Sleep -Milliseconds 1700
   } else {
-    Idle
+    # A different indexed Codex thread may keep running in the background.
+    # Never touch its composer or interrupt it. Check the destination below.
     if (CleanValue (Editor).Current.Value) { Fail 'Existing draft left intact' }
     if ($r.agent -eq 'codex' -and $r.nativeId -and -not ((Texts) -match ([regex]::Escape($tag)))) {
       Start-Process -FilePath ("codex://threads/" + $r.nativeId)

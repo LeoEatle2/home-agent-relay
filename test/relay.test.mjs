@@ -263,7 +263,12 @@ test("bound signatures, model argument validation and explicit access", () => {
 	assert.throws(() => settings({ access: "unknown" }));
 });
 
-import { AgentFailure, runDesktop } from "../desktop.mjs";
+import {
+	AgentFailure,
+	desktopActivity,
+	openCodexThread,
+	runDesktop,
+} from "../desktop.mjs";
 
 test("desktop v3 cannot be downgraded to an exec envelope", () => {
 	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -829,4 +834,108 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
 	const bad = await send("new", "login", ["--agent", "kimi", "bad login"]);
 	assert.match(bad.text, /登录/);
 	assert.doesNotMatch(bad.text, /private-secret/);
+});
+
+test(
+	"Codex Desktop releases the composer before completion and never polls another chat",
+	{ timeout: 12000 },
+	async () => {
+		const seen = [];
+		const first = randomUUID(),
+			second = randomUUID();
+		const history = new Map();
+		const firstSubmitted = Promise.withResolvers();
+		const accept = Promise.withResolvers();
+		const driver = async ({ action, id, jobId }) => {
+			assert.notEqual(
+				action,
+				"result",
+				"detached turns cannot query the current window",
+			);
+			seen.push(jobId);
+			if (jobId === first) {
+				firstSubmitted.resolve();
+				await accept.promise;
+			}
+			history.set(id, { jobId, native: randomUUID() });
+			return { id, jobId, submitted: true };
+		};
+		let reads = 0;
+		const index = {
+			thread: (id) => history.get(id)?.native,
+			turn: (native, jobId) => {
+				assert.ok(
+					[...history.values()].some(
+						(x) => x.native === native && x.jobId === jobId,
+					),
+				);
+				if (jobId === second) return { text: "fast" };
+				reads++;
+				if (reads === 1) return { busy: true, pending: true };
+				if (reads === 2) return undefined;
+				return { text: "slow" };
+			},
+		};
+		const submit = (jobId) =>
+			runDesktop(
+				{ jobId, profile: settings(), message: "test", remember: () => {} },
+				driver,
+				index,
+			);
+		const slow = submit(first);
+		await firstSubmitted.promise;
+		const fast = submit(second);
+		assert.deepEqual(desktopActivity(), { waiting: 1, background: 0 });
+		assert.equal(
+			await openCodexThread(() => assert.fail("composer active")),
+			"manual",
+		);
+		assert.deepEqual(seen, [first]);
+		accept.resolve();
+		assert.equal(await Promise.race([slow, fast]), "fast");
+		assert.deepEqual(seen, [first, second]);
+		assert.deepEqual(desktopActivity(), { waiting: 0, background: 1 });
+		assert.equal(await slow, "slow");
+		assert.deepEqual(desktopActivity(), { waiting: 0, background: 0 });
+		assert.equal(reads, 3);
+	},
+);
+
+test("a desktop without indexed turns keeps its window until its reply", async () => {
+	const submitted = Promise.withResolvers(),
+		finish = Promise.withResolvers();
+	const first = randomUUID(),
+		second = randomUUID();
+	const seen = [];
+	const driver = async ({ action, id, jobId }) => {
+		if (action === "result") {
+			if (jobId === first) {
+				submitted.resolve();
+				await finish.promise;
+			}
+			return { id, jobId, text: jobId };
+		}
+		seen.push(jobId);
+		return { id, jobId, submitted: true };
+	};
+	const submit = (jobId) =>
+		runDesktop(
+			{ jobId, profile: settings(), message: "test", remember: () => {} },
+			driver,
+		);
+	const a = submit(first);
+	await submitted.promise;
+	const b = submit(second);
+	await new Promise((r) => setImmediate(r));
+	assert.deepEqual(seen, [first]);
+	finish.resolve();
+	assert.deepEqual(await Promise.all([a, b]), [first, second]);
+	assert.deepEqual(seen, [first, second]);
+	assert.deepEqual(
+		await Promise.all([
+			openCodexThread(async () => "A"),
+			openCodexThread(async () => "B"),
+		]),
+		["A", "B"],
+	);
 });

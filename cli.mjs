@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { AgentFailure } from "./desktop.mjs";
+import { AgentFailure, openCodexThread } from "./desktop.mjs";
 import { validId } from "./protocol.mjs";
 
 const exec = promisify(execFile);
@@ -73,23 +73,25 @@ const desktopOpts = { timeout: 12000, windowsHide: true };
 async function showDesktop(agent, id) {
 	if (process.env.HOME_AGENT_SHOW === "off") return "disabled";
 	if (agent === "codex") {
-		if (!validId(id)) throw Error("invalid thread");
-		const link = `codex://threads/${id}`;
-		if (win)
-			await exec(
-				ps(),
-				[
-					"-NoProfile",
-					"-NonInteractive",
-					"-Command",
-					`Start-Process -FilePath '${link}'`,
-				],
-				desktopOpts,
-			);
-		else if (process.platform === "darwin")
-			await exec("/usr/bin/open", [link], desktopOpts);
-		else return "manual";
-		return "thread-open-requested";
+		return openCodexThread(async () => {
+			if (!validId(id)) throw Error("invalid thread");
+			const link = `codex://threads/${id}`;
+			if (win)
+				await exec(
+					ps(),
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						`Start-Process -FilePath '${link}'`,
+					],
+					desktopOpts,
+				);
+			else if (process.platform === "darwin")
+				await exec("/usr/bin/open", [link], desktopOpts);
+			else return "manual";
+			return "thread-open-requested";
+		});
 	}
 	// Kimi Code Desktop shares local session history. Do not open the ordinary
 	// Kimi client, force a session takeover, or click a guessed conversation.
