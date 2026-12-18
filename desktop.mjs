@@ -9,7 +9,7 @@ import { adapters } from "./agents.mjs";
 import { validId } from "./protocol.mjs";
 
 const execute = promisify(execFile);
-const clients = new Map([["codex", ["Codex"]], ...adapters]);
+const clients = new Map([["codex", ["Codex", "ChatGPT"]], ...adapters]);
 export class AgentFailure extends Error {}
 
 async function windows(request) {
@@ -78,12 +78,54 @@ export function codexThread(
 		db = new DatabaseSync(join(home, "state_5.sqlite"), { readOnly: true });
 		const rows = db
 			.prepare(
-				"SELECT id FROM threads WHERE archived=0 AND originator='Codex Desktop' AND cwd=? COLLATE NOCASE AND first_user_message GLOB ? LIMIT 2",
+				"SELECT id FROM threads WHERE archived=0 AND originator='Codex Desktop' AND (cwd=? COLLATE NOCASE OR ? IS NULL) AND first_user_message GLOB ? LIMIT 2",
 			)
-			.all(cwd, `HAR-${id} *`);
+			.all(cwd ?? null, cwd ?? null, `HAR-${id} *`);
 		if (rows.length === 1 && validId(rows[0].id)) return rows[0].id;
 	} catch {
 		// Other client schemas can still continue a visibly matching conversation.
+	} finally {
+		db?.close();
+	}
+}
+
+// The client can virtualize long responses. Prefer the final message from
+// the exact marked turn when the local desktop history exposes that index.
+export function desktopTurn(
+	nativeId,
+	jobId,
+	home = process.env.CODEX_HOME || join(homedir(), ".codex"),
+) {
+	if (!validId(nativeId) || !validId(jobId)) return;
+	let db;
+	try {
+		db = new DatabaseSync(join(home, "thread_history_1.sqlite"), {
+			readOnly: true,
+		});
+		const row = db
+			.prepare(`SELECT t.status, json_extract(a.item_json,'$.text') AS text
+    FROM thread_turns t JOIN thread_items u ON u.thread_id=t.thread_id AND u.item_id=t.first_user_item_id
+    LEFT JOIN thread_items a ON a.thread_id=t.thread_id AND a.item_id=t.final_agent_item_id AND a.item_type='agentMessage'
+    WHERE t.thread_id=? AND u.item_type='userMessage' AND instr(u.item_json,?)>0
+    ORDER BY t.rollout_ordinal DESC LIMIT 1`)
+			.get(nativeId, `BEGIN-${jobId}`);
+		if (!row) return;
+		if (
+			row.status === "completed" &&
+			typeof row.text === "string" &&
+			row.text.trim()
+		) {
+			const text = row.text
+				.trim()
+				.replace(new RegExp(`^BEGIN-${jobId}\\s*`), "")
+				.replace(new RegExp(`\\s*END-${jobId}$`), "")
+				.trim();
+			if (text) return { text };
+		}
+		if (row.status === "inProgress") return { busy: true, pending: true };
+		if (["failed", "interrupted"].includes(row.status)) return { failed: true };
+	} catch {
+		// Legacy clients require the marked UI response instead.
 	} finally {
 		db?.close();
 	}
@@ -105,10 +147,10 @@ export async function runDesktop(opts, driver = windows) {
 		agent === "codex" &&
 		(profile.access !== "full" ||
 			profile.model !== "gpt-6.3-astra" ||
-			profile.effort !== "persistent")
+			!["persistent", "high"].includes(profile.effort))
 	)
 		throw new AgentFailure(
-			"当前桌面适配只接受完全访问、gpt-6.3-astra 和 persistent，不能保证其他参数",
+			"当前桌面适配只接受完全访问、gpt-6.3-astra 和 persistent 或 high，不能保证其他参数",
 		);
 	const previous = pending.get(agent) ?? Promise.resolve();
 	const slot = Promise.withResolvers();
@@ -122,7 +164,7 @@ export async function runDesktop(opts, driver = windows) {
 			processes: clients.get(agent),
 			nativeId:
 				agent === "codex" && thread && driver === windows
-					? codexThread(id, cwd)
+					? codexThread(id)
 					: undefined,
 			topic,
 			cwd,
@@ -130,12 +172,25 @@ export async function runDesktop(opts, driver = windows) {
 			id,
 			jobId,
 		};
+		if (agent === "codex") req.effort = profile.effort;
 		const receipt = await driver(req);
 		if (receipt.id !== id || receipt.jobId !== jobId || !receipt.submitted)
 			throw new AgentFailure("客户端未确认对应话题，未自动重试");
 		remember(id);
 		let lastBusy = Date.now();
 		for (;;) {
+			if (agent === "codex" && driver === windows) {
+				req.nativeId ??= codexThread(id);
+				const turn = desktopTurn(req.nativeId, jobId);
+				if (turn?.failed)
+					throw new AgentFailure("桌面端报告该轮失败或中断，未重发");
+				if (turn?.text) return turn.text;
+				if (turn?.busy) {
+					lastBusy = Date.now();
+					await new Promise((r) => setTimeout(r, 3000));
+					continue;
+				}
+			}
 			const result = await driver({
 				...req,
 				action: "result",

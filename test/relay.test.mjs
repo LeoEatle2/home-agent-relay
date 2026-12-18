@@ -653,7 +653,7 @@ test("unlimited by default, signed live limits survive restart without interrupt
 		assert.throws(() => makeTask("parallel", invalid, []));
 });
 
-import { codexThread } from "../desktop.mjs";
+import { codexThread, desktopTurn } from "../desktop.mjs";
 
 test("only a unique matching desktop thread can be reopened", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "desktop-index-"));
@@ -676,7 +676,45 @@ test("only a unique matching desktop thread can be reopened", (t) => {
 	assert.equal(codexThread(tag, dir, dir), undefined);
 	add("Codex Desktop", dir);
 	assert.equal(codexThread(tag, dir, dir), id);
+	assert.equal(codexThread(tag, undefined, dir), undefined);
 	assert.equal(codexThread(randomUUID(), dir, dir), undefined);
 	add("Codex Desktop", dir);
 	assert.equal(codexThread(tag, dir, dir), undefined);
+});
+
+test("desktop history is scoped to a single thread, job and final answer", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "relay-turn-"));
+	const db = new DatabaseSync(join(dir, "thread_history_1.sqlite"));
+	t.after(() => {
+		db.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
+	db.exec(
+		"CREATE TABLE thread_turns(thread_id,rollout_ordinal,status,first_user_item_id,final_agent_item_id); CREATE TABLE thread_items(thread_id,item_id,item_type,item_json)",
+	);
+	const job = randomUUID(),
+		id = randomUUID();
+	const insert = db.prepare("INSERT INTO thread_items VALUES(?,?,?,?)");
+	insert.run(
+		id,
+		"u",
+		"userMessage",
+		JSON.stringify({ content: [{ text: `BEGIN-${job}` }] }),
+	);
+	insert.run(
+		id,
+		"a",
+		"agentMessage",
+		JSON.stringify({ text: `BEGIN-${job}\nOK\nEND-${job}` }),
+	);
+	db.prepare("INSERT INTO thread_turns VALUES(?,1,'inProgress','u','a')").run(
+		id,
+	);
+	assert.deepEqual(desktopTurn(id, job, dir), { pending: true, busy: true });
+	assert.equal(desktopTurn(randomUUID(), job, dir), undefined);
+	assert.equal(desktopTurn(id, randomUUID(), dir), undefined);
+	db.exec("UPDATE thread_turns SET status='completed'");
+	assert.deepEqual(desktopTurn(id, job, dir), { text: "OK" });
+	db.exec("UPDATE thread_turns SET status='failed'");
+	assert.deepEqual(desktopTurn(id, job, dir), { failed: true });
 });
