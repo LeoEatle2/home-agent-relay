@@ -1,13 +1,31 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { promisify } from "node:util";
 import { api, init, open, origin, seal, secret } from "../protocol.mjs";
 import { relay } from "../server.mjs";
+import {
+	makeTask,
+	publicId,
+	settings,
+	signed,
+	trust,
+	verified,
+} from "../sessions.mjs";
 import { worker } from "../worker.mjs";
 
 async function fixture(t) {
@@ -28,7 +46,7 @@ async function fixture(t) {
 		const closed = once(server, "close");
 		server.close();
 		await closed;
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 	});
 	function start(options = {}) {
 		w?.close();
@@ -148,17 +166,6 @@ test("interrupted execution is not repeated and cached answers can be sent again
 	assert.equal(count, 0);
 });
 
-import { generateKeyPairSync } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import {
-	makeTask,
-	publicId,
-	settings,
-	signed,
-	trust,
-	verified,
-} from "../sessions.mjs";
-
 test("only signed requests from the selected Mac can create or resume a full session", async (t) => {
 	const { s, start, result, enqueue, file } = await fixture(t);
 	const key = generateKeyPairSync("ed25519").privateKey;
@@ -236,18 +243,20 @@ test("only signed requests from the selected Mac can create or resume a full ses
 	assert.equal(calls[2].sandbox, "workspace-write");
 });
 
-test("bound signatures, model argument validation and explicit access", () => {
+test("bound signatures, argument validation, cwd, and control actions", () => {
 	const key = generateKeyPairSync("ed25519").privateKey;
 	const pub = trust(publicId(key));
 	const id = randomUUID();
 	const task = makeTask(
 		"new",
 		"topic",
-		["--access", "read", "--persistent"],
+		["--access", "read", "--persistent", "--cwd", "/tmp/project"],
 		() => "hello",
 	);
 	const env = signed(key, id, task);
-	assert.equal(verified(pub, id, env).profile.access, "read");
+	const ok = verified(pub, id, env);
+	assert.equal(ok.profile.access, "read");
+	assert.equal(ok.cwd, "/tmp/project");
 	assert.throws(() => verified(pub, randomUUID(), env));
 	assert.throws(() =>
 		verified(pub, id, { ...env, body: env.body.replace('"read"', '"full"') }),
@@ -258,126 +267,26 @@ test("bound signatures, model argument validation and explicit access", () => {
 	assert.throws(() =>
 		makeTask("follow", "topic", ["--access", "full", "task"]),
 	);
+	assert.throws(() =>
+		makeTask("follow", "topic", ["--cwd", "/tmp/project", "task"]),
+	);
 	assert.throws(() => settings({ model: "--config" }));
 	assert.throws(() => settings({ effort: "persistent; run command" }));
 	assert.throws(() => settings({ access: "unknown" }));
+	// Control commands
+	const psEnv = signed(key, id, makeTask("ps", "--limit", ["10"]));
+	assert.deepEqual(verified(pub, id, psEnv).limit, 10);
+	const logsEnv = signed(key, id, makeTask("logs", "butterfly", ["--tail", "50"]));
+	assert.equal(verified(pub, id, logsEnv).target, "butterfly");
+	assert.equal(verified(pub, id, logsEnv).tail, 50);
+	const cancelEnv = signed(key, id, makeTask("cancel", "butterfly", []));
+	assert.equal(verified(pub, id, cancelEnv).target, "butterfly");
+	assert.throws(() => makeTask("logs", "../bad", []));
+	assert.throws(() => makeTask("cancel", "bad/target", []));
+	assert.throws(() => makeTask("ps", "--limit", ["999"]));
 });
 
-import {
-	AgentFailure,
-	desktopActivity,
-	openCodexThread,
-	runDesktop,
-} from "../desktop.mjs";
-
-test("desktop v3 cannot be downgraded to an exec envelope", () => {
-	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-	for (const action of ["new", "follow"]) {
-		const id = randomUUID();
-		const env = signed(
-			privateKey,
-			id,
-			makeTask(action, "demo", ["--desktop", "test"]),
-		);
-		assert.equal(env.v, 3);
-		assert.throws(() => verified(publicKey, id, { ...env, v: 2 }));
-		assert.equal(verified(publicKey, id, env).action, action);
-	}
-});
-
-test("desktop clients bind new and follow to one topic, reject mismatches and never invoke a CLI", async (t) => {
-	const { s, start, result } = await fixture(t);
-	const key = generateKeyPairSync("ed25519").privateKey;
-	for (const agent of ["kimi", "claude", "antigravity", "qoder", "codex"]) {
-		const seen = [];
-		const driver = async (req) => {
-			seen.push(req);
-			assert.equal(req.agent, agent);
-			const { id, jobId } = req;
-			return { id, jobId, submitted: true, text: "OK" };
-		};
-		const submit = async (action) => {
-			const jobId = randomUUID();
-			const task = makeTask(
-				action,
-				agent,
-				action === "new" ? ["--desktop", "--agent", agent, "Test"] : ["again"],
-			);
-			await api(s, `/jobs/${jobId}`, {
-				request: seal(s, `request/${jobId}`, signed(key, jobId, task)),
-			});
-			await start({
-				trustedSender: publicId(key),
-				run: (opts) => runDesktop(opts, driver),
-			}).step();
-			return result(jobId);
-		};
-		const first = await submit("new");
-		assert.equal(first.text, "OK");
-		assert.equal(first.session.transport, "desktop");
-		const next = await submit("follow");
-		assert.deepEqual(first.session, next.session);
-		assert.deepEqual(
-			seen.map((r) => r.action),
-			["new", "result", "follow", "result"],
-		);
-		assert.equal(seen[0].id, seen[2].id);
-		assert.equal(seen[2].message, "again");
-		assert.equal(seen[1].message, undefined);
-	}
-	const opts = {
-		profile: settings(),
-		jobId: randomUUID(),
-		message: "test",
-		remember: () => assert.fail("wrong thread"),
-	};
-	await assert.rejects(
-		runDesktop(opts, async (req) => ({
-			...req,
-			id: randomUUID(),
-			submitted: true,
-		})),
-		AgentFailure,
-	);
-	await assert.rejects(
-		runDesktop({ ...opts, profile: settings({ access: "read" }) }, async () =>
-			assert.fail(),
-		),
-		AgentFailure,
-	);
-});
-
-test("a CLI-era topic is never resumed on a desktop by guessing", async (t) => {
-	const { s, file, start, result } = await fixture(t);
-	const key = generateKeyPairSync("ed25519").privateKey;
-	const trustedSender = publicId(key);
-	const w = start({ trustedSender, run: () => assert.fail("legacy dispatch") });
-	const db = new DatabaseSync(file);
-	db.prepare("INSERT INTO topics VALUES(?,?,?,?,?)").run(
-		"old",
-		randomUUID(),
-		"noop",
-		"danger-full-access",
-		JSON.stringify({ profile: settings(), owner: trustedSender }),
-	);
-	db.close();
-	const id = randomUUID();
-	await api(s, `/jobs/${id}`, {
-		request: seal(
-			s,
-			`request/${id}`,
-			signed(key, id, makeTask("follow", "old", ["again"])),
-		),
-	});
-	await w.step();
-	assert.match((await result(id)).text, /旧版话题/);
-});
-
-import { execFile } from "node:child_process";
-import { resolve } from "node:path";
-import { promisify } from "node:util";
-
-test("v4 probe and explicit desktop task do not start CLI inference", async (t) => {
+test("v5 CLI probe reports cli-only and direct run queues a fresh CLI task", async (t) => {
 	const { s, h, dir } = await fixture(t);
 	const relayPath = resolve("relay.mjs");
 	const env = {
@@ -393,7 +302,7 @@ test("v4 probe and explicit desktop task do not start CLI inference", async (t) 
 		});
 	writeFileSync(
 		env.CODEX_BIN,
-		"if(process.argv[2]==='--version')console.log('codex-cli 0.178.0');else throw Error('CLI must not run')",
+		"if(process.argv[2]==='--version')console.log('codex-cli 0.178.0');else throw Error('CLI must not run on probe')",
 	);
 	for (const [role, config] of Object.entries({ sender: s, home: h }))
 		writeFileSync(join(env.RELAY_DIR, `${role}.json`), JSON.stringify(config));
@@ -406,15 +315,7 @@ test("v4 probe and explicit desktop task do not start CLI inference", async (t) 
 		await new Promise((r) => setTimeout(r, 40));
 	}
 	await step();
-	assert.match((await probe).stdout, /v4 hybrid.*codex@0.178.0/);
-	const id = (
-		await cli("new", "VJ", "--desktop", "--access", "read", "test")
-	).stdout.trim();
-	await step();
-	await assert.rejects(
-		cli("get", id),
-		(err) => err.code === 2 && err.stdout.includes("完全访问"),
-	);
+	assert.match((await probe).stdout, /v5 cli-only.*codex@0.178.0/);
 	await assert.rejects(cli("ask", "VJ", "test"), /旧版/);
 });
 
@@ -425,7 +326,7 @@ test(
 		const root = mkdtempSync(join(tmpdir(), "relay launcher "));
 		t.after(() => rmSync(root, { recursive: true, force: true }));
 		const local = join(root, "HomeCodexRelay");
-		const client = join(local, "client-v2");
+		const client = join(local, "client-v5");
 		mkdirSync(client, { recursive: true });
 		const key = publicId(generateKeyPairSync("ed25519").privateKey);
 		const template = readFileSync("windows/Start-Full.cmd.in", "utf8").replace(
@@ -451,7 +352,7 @@ test(
 			["/d", "/c", "Start-Full.cmd"],
 			{ env, cwd: client, timeout: 15000 },
 		);
-		child.child.stdin.end("x\\n");
+		child.child.stdin.end("x\n");
 		await child;
 		assert.deepEqual(JSON.parse(readFileSync(join(client, "launched.json"))), [
 			local,
@@ -463,14 +364,13 @@ test(
 	},
 );
 
-test("agent profiles reject unsupported overrides and cannot switch on follow", () => {
+test("agent profiles support codex/kimi/claude options and reject invalid overrides", () => {
 	for (const flags of [
 		["--agent", "unknown"],
 		["--agent", "constructor"],
 		["--agent", "kimi", "--persistent"],
-		["--agent", "qoder", "--model", "gpt"],
-		["--agent", "claude", "--access", "read"],
-		["--agent", "antigravity", "--access", "full"],
+		["--agent", "kimi", "--access", "full"],
+		["--agent", "claude", "--persistent"],
 		["--agent", "codex", "--access", "native"],
 	])
 		assert.throws(() => makeTask("new", "project", [...flags, "test"]));
@@ -478,6 +378,19 @@ test("agent profiles reject unsupported overrides and cannot switch on follow", 
 		makeTask("follow", "project", ["--agent", "kimi", "test"]),
 	);
 	assert.deepEqual(settings({ agent: "codex" }), settings());
+	assert.deepEqual(settings({ agent: "kimi", model: "k2.5" }), {
+		agent: "kimi",
+		model: "k2.5",
+		access: "native",
+	});
+	assert.deepEqual(
+		settings({ agent: "claude", model: "claude-sonnet-4-6", access: "read" }),
+		{
+			agent: "claude",
+			model: "claude-sonnet-4-6",
+			access: "read",
+		},
+	);
 });
 
 test("parallel topics, in-order follow-ups, bounded capacity and independent probes", async (t) => {
@@ -667,77 +580,14 @@ test("unlimited by default, signed live limits survive restart without interrupt
 		assert.throws(() => makeTask("parallel", invalid, []));
 });
 
-import { codexThread, desktopTurn } from "../desktop.mjs";
-
-test("only a unique matching desktop thread can be reopened", (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "desktop-index-"));
-	const db = new DatabaseSync(join(dir, "state_5.sqlite"));
-	t.after(() => {
-		db.close();
-		rmSync(dir, { recursive: true, force: true });
-	});
-	db.exec(
-		"CREATE TABLE threads (id, archived, originator, cwd, first_user_message)",
-	);
-	const id = randomUUID(),
-		tag = randomUUID();
-	const add = (source, path) =>
-		db
-			.prepare("INSERT INTO threads VALUES(?,0,?,?,?)")
-			.run(id, source, path, `HAR-${tag} project`);
-	add("codex_exec", dir);
-	add("Codex Desktop", "other");
-	assert.equal(codexThread(tag, dir, dir), undefined);
-	add("Codex Desktop", dir);
-	assert.equal(codexThread(tag, dir, dir), id);
-	assert.equal(codexThread(tag, undefined, dir), undefined);
-	assert.equal(codexThread(randomUUID(), dir, dir), undefined);
-	add("Codex Desktop", dir);
-	assert.equal(codexThread(tag, dir, dir), undefined);
-});
-
-test("desktop history is scoped to a single thread, job and final answer", (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "relay-turn-"));
-	const db = new DatabaseSync(join(dir, "thread_history_1.sqlite"));
-	t.after(() => {
-		db.close();
-		rmSync(dir, { recursive: true, force: true });
-	});
-	db.exec(
-		"CREATE TABLE thread_turns(thread_id,rollout_ordinal,status,first_user_item_id,final_agent_item_id); CREATE TABLE thread_items(thread_id,item_id,item_type,item_json)",
-	);
-	const job = randomUUID(),
-		id = randomUUID();
-	const insert = db.prepare("INSERT INTO thread_items VALUES(?,?,?,?)");
-	insert.run(
-		id,
-		"u",
-		"userMessage",
-		JSON.stringify({ content: [{ text: `BEGIN-${job}` }] }),
-	);
-	insert.run(
-		id,
-		"a",
-		"agentMessage",
-		JSON.stringify({ text: `BEGIN-${job}\nOK\nEND-${job}` }),
-	);
-	db.prepare("INSERT INTO thread_turns VALUES(?,1,'inProgress','u','a')").run(
-		id,
-	);
-	assert.deepEqual(desktopTurn(id, job, dir), { pending: true, busy: true });
-	assert.equal(desktopTurn(randomUUID(), job, dir), undefined);
-	assert.equal(desktopTurn(id, randomUUID(), dir), undefined);
-	db.exec("UPDATE thread_turns SET status='completed'");
-	assert.deepEqual(desktopTurn(id, job, dir), { text: "OK" });
-	db.exec("UPDATE thread_turns SET status='failed'");
-	assert.deepEqual(desktopTurn(id, job, dir), { failed: true });
-});
-
-test("v4 CLI routing, native IDs, display failure isolation and restart-safe follow", async (t) => {
+test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart-safe follow", async (t) => {
 	const { dir, start, result, s } = await fixture(t);
 	const key = generateKeyPairSync("ed25519").privateKey;
+	const projectDir = join(dir, "existing-project");
+	mkdirSync(projectDir);
+	const realProject = realpathSync(projectDir);
 	const bin = join(dir, "test agent.mjs");
-	const names = ["CODEX_BIN", "HOME_AGENT_KIMI_BIN"];
+	const names = ["CODEX_BIN", "HOME_AGENT_KIMI_BIN", "HOME_AGENT_CLAUDE_BIN"];
 	for (const name of names) {
 		const old = process.env[name];
 		t.after(() => {
@@ -747,6 +597,7 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
 		process.env[name] = bin;
 	}
 	const codexId = randomUUID();
+	const claudeId = "claude-sess-77";
 	writeFileSync(
 		bin,
 		`
@@ -760,11 +611,17 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
   if(text==='continue')assert.equal(args.at(-2),'${codexId}')
   assert.equal(args[args.indexOf('--sandbox')+1],'read-only')
   assert.equal(args[args.indexOf('--model')+1],'gpt-6.3-astra')
-  assert.ok(args.includes('model_reasoning_effort="persistent"'))
   emit({type:'thread.started',thread_id:'${codexId}'})
   emit({type:'turn.started'})
   emit({type:'item.completed',item:{type:'agent_message',text}})
   emit({type:'turn.completed'})
+ }else if(args[0]==="-p"){
+  const text=readFileSync(0,'utf8')
+  if(text==='continue') assert.equal(args[args.indexOf('--resume')+1],'${claudeId}')
+  assert.ok(args.includes('--dangerously-skip-permissions'))
+  emit({type:'system',session_id:'${claudeId}'})
+  emit({type:'assistant',message:{content:[{type:'text',text:'claude:'+text}]}})
+  emit({type:'result',session_id:'${claudeId}',result:'claude:'+text})
  }else if(args[0]==="session"){
   assert.equal(args[1],"list")
   assert.equal(args[args.indexOf("--cwd")+1],process.cwd())
@@ -774,7 +631,7 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
   if(msg==='locked'){process.stderr.write('Session locked sensitive-text');process.exit(4)}
   if(msg==='bad login'){process.stderr.write('invalid_grant private-secret');process.exit(1)}
   if(existsSync('id'))assert.deepEqual(args.slice(0,-1),['--session','k-102'])
-  else {assert.equal(args.length,1);writeFileSync('id','k-102')}
+  else {writeFileSync('id','k-102')}
   console.log('• '+msg)
  }
  `,
@@ -783,18 +640,10 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
 	const send = async (action, topic, args) => {
 		const id = randomUUID();
 		const task = makeTask(action, topic, args);
-		const envelope = signed(key, id, task);
-		assert.equal(envelope.v, task.desktopOnly ? 3 : 4);
-		assert.throws(() =>
-			verified(trust(publicId(key)), id, {
-				...envelope,
-				v: envelope.v === 4 ? 3 : 4,
-			}),
-		);
 		await api(s, `/jobs/${id}`, {
-			request: seal(s, `request/${id}`, envelope),
+			request: seal(s, `request/${id}`, signed(key, id, task)),
 		});
-		const worker = start({
+		const w = start({
 			trustedSender: publicId(key),
 			show: async (agent, thread) => {
 				shown.push([agent, thread]);
@@ -802,147 +651,80 @@ test("v4 CLI routing, native IDs, display failure isolation and restart-safe fol
 				return "shared-history";
 			},
 		});
-		await worker.step();
-		return result(id);
+		await w.step();
+		return { id, res: await result(id) };
 	};
-	const first = await send("new", "codex", ["--access", "read", "hello"]);
-	assert.equal(first.text, "hello");
-	assert.equal(first.session.transport, "cli");
-	assert.equal(first.session.thread, codexId);
-	assert.equal(first.session.display, "open-failed");
-	const rejected = await send("follow", "codex", ["--desktop", "wrong"]);
-	assert.equal(rejected.ok, false);
-	const again = await send("follow", "codex", ["continue"]);
-	assert.equal(again.text, "continue");
-	assert.equal(again.session.thread, codexId);
-	const k = await send("new", "kimi", ["--agent", "kimi", "hello"]);
-	assert.equal(k.text, "hello");
-	assert.equal(k.session.thread, "k-102");
-	assert.equal(k.session.display, "shared-history");
-	assert.equal(k.session.transport, "cli");
-	assert.notEqual(first.session.cwd, k.session.cwd);
-	const k2 = await send("follow", "kimi", ["continue"]);
+	// Codex in custom --cwd
+	const { id: c1Id, res: c1 } = await send("new", "codex", [
+		"--access",
+		"read",
+		"--cwd",
+		projectDir,
+		"hello",
+	]);
+	assert.equal(c1.text, "hello");
+	assert.equal(c1.session.cwd, realProject);
+	assert.equal(c1.session.thread, codexId);
+	assert.equal(c1.session.display, "open-failed");
+	assert.ok(existsSync(join(dir, "logs", `${c1Id}.log`)));
+	// Follow preserves custom --cwd
+	const { res: c2 } = await send("follow", "codex", ["continue"]);
+	assert.equal(c2.text, "continue");
+	assert.equal(c2.session.cwd, realProject);
+	// Invalid --cwd fails cleanly
+	const { res: badCwd } = await send("new", "badcwd", [
+		"--cwd",
+		join(dir, "does-not-exist"),
+		"hello",
+	]);
+	assert.equal(badCwd.ok, false);
+	assert.match(badCwd.text, /工作目录/);
+	// Kimi CLI
+	const { res: k1 } = await send("new", "kimi", ["--agent", "kimi", "hello"]);
+	assert.equal(k1.text, "hello");
+	assert.equal(k1.session.thread, "k-102");
+	assert.equal(k1.session.display, "shared-history");
+	const { res: k2 } = await send("follow", "kimi", ["continue"]);
 	assert.equal(k2.session.thread, "k-102");
 	assert.equal(k2.text, "continue");
+	// Claude CLI
+	const { res: cl1 } = await send("new", "claude", [
+		"--agent",
+		"claude",
+		"--cwd",
+		projectDir,
+		"hello",
+	]);
+	assert.equal(cl1.text, "claude:hello");
+	assert.equal(cl1.session.thread, claudeId);
+	assert.equal(cl1.session.cwd, realProject);
+	const { res: cl2 } = await send("follow", "claude", ["continue"]);
+	assert.equal(cl2.text, "claude:continue");
+	assert.equal(cl2.session.thread, claudeId);
+	// Error sanitization
+	const { res: locked } = await send("follow", "kimi", ["locked"]);
+	assert.match(locked.text, /占用/);
+	assert.doesNotMatch(locked.text, /sensitive/);
+	const { res: bad } = await send("new", "login", [
+		"--agent",
+		"kimi",
+		"bad login",
+	]);
+	assert.match(bad.text, /登录/);
+	assert.doesNotMatch(bad.text, /private-secret/);
 	assert.deepEqual(shown, [
 		["codex", codexId],
 		["kimi", "k-102"],
+		["claude", claudeId],
 	]);
-	const locked = await send("follow", "kimi", ["locked"]);
-	assert.match(locked.text, /占用/);
-	assert.doesNotMatch(locked.text, /sensitive/);
-	const bad = await send("new", "login", ["--agent", "kimi", "bad login"]);
-	assert.match(bad.text, /登录/);
-	assert.doesNotMatch(bad.text, /private-secret/);
 });
 
-test(
-	"Codex Desktop releases the composer before completion and never polls another chat",
-	{ timeout: 12000 },
-	async () => {
-		const seen = [];
-		const first = randomUUID(),
-			second = randomUUID();
-		const history = new Map();
-		const firstSubmitted = Promise.withResolvers();
-		const accept = Promise.withResolvers();
-		const driver = async ({ action, id, jobId }) => {
-			assert.notEqual(
-				action,
-				"result",
-				"detached turns cannot query the current window",
-			);
-			seen.push(jobId);
-			if (jobId === first) {
-				firstSubmitted.resolve();
-				await accept.promise;
-			}
-			history.set(id, { jobId, native: randomUUID() });
-			return { id, jobId, submitted: true };
-		};
-		let reads = 0;
-		const index = {
-			thread: (id) => history.get(id)?.native,
-			turn: (native, jobId) => {
-				assert.ok(
-					[...history.values()].some(
-						(x) => x.native === native && x.jobId === jobId,
-					),
-				);
-				if (jobId === second) return { text: "fast" };
-				reads++;
-				if (reads === 1) return { busy: true, pending: true };
-				if (reads === 2) return undefined;
-				return { text: "slow" };
-			},
-		};
-		const submit = (jobId) =>
-			runDesktop(
-				{ jobId, profile: settings(), message: "test", remember: () => {} },
-				driver,
-				index,
-			);
-		const slow = submit(first);
-		await firstSubmitted.promise;
-		const fast = submit(second);
-		assert.deepEqual(desktopActivity(), { waiting: 1, background: 0 });
-		assert.equal(
-			await openCodexThread(() => assert.fail("composer active")),
-			"manual",
-		);
-		assert.deepEqual(seen, [first]);
-		accept.resolve();
-		assert.equal(await Promise.race([slow, fast]), "fast");
-		assert.deepEqual(seen, [first, second]);
-		assert.deepEqual(desktopActivity(), { waiting: 0, background: 1 });
-		assert.equal(await slow, "slow");
-		assert.deepEqual(desktopActivity(), { waiting: 0, background: 0 });
-		assert.equal(reads, 3);
-	},
-);
-
-test("a desktop without indexed turns keeps its window until its reply", async () => {
-	const submitted = Promise.withResolvers(),
-		finish = Promise.withResolvers();
-	const first = randomUUID(),
-		second = randomUUID();
-	const seen = [];
-	const driver = async ({ action, id, jobId }) => {
-		if (action === "result") {
-			if (jobId === first) {
-				submitted.resolve();
-				await finish.promise;
-			}
-			return { id, jobId, text: jobId };
-		}
-		seen.push(jobId);
-		return { id, jobId, submitted: true };
-	};
-	const submit = (jobId) =>
-		runDesktop(
-			{ jobId, profile: settings(), message: "test", remember: () => {} },
-			driver,
-		);
-	const a = submit(first);
-	await submitted.promise;
-	const b = submit(second);
-	await new Promise((r) => setImmediate(r));
-	assert.deepEqual(seen, [first]);
-	finish.resolve();
-	assert.deepEqual(await Promise.all([a, b]), [first, second]);
-	assert.deepEqual(seen, [first, second]);
-	assert.deepEqual(
-		await Promise.all([
-			openCodexThread(async () => "A"),
-			openCodexThread(async () => "B"),
-		]),
-		["A", "B"],
-	);
-});
-
-test("chat chooses locally at execution, preserves identity after restart and rejects conflicting options", async (t) => {
-	const { s, start, result } = await fixture(t);
+test("chat chooses locally at execution, preserves cwd/identity after restart and rejects conflicting options", async (t) => {
+	const { dir, s, start, result } = await fixture(t);
 	const key = generateKeyPairSync("ed25519").privateKey;
+	const projectDir = join(dir, "chat-proj");
+	mkdirSync(projectDir);
+	const realProject = realpathSync(projectDir);
 	const enqueue = async (topic, args) => {
 		const id = randomUUID();
 		const task = makeTask("chat", topic, args);
@@ -951,41 +733,38 @@ test("chat chooses locally at execution, preserves identity after restart and re
 		});
 		return id;
 	};
-	const calls = [];
+	const seen = [];
 	const run = async (opts) => {
-		calls.push(opts);
-		opts.remember(opts.thread ?? randomUUID());
-		return "ok";
+		const id = opts.thread ?? randomUUID();
+		opts.remember(id);
+		seen.push({ thread: id, cwd: opts.cwd, profile: opts.profile });
+		return opts.message;
 	};
-	const opts = { run, trustedSender: publicId(key) };
-	const w = start(opts);
-	const a = await enqueue("alpha", ["--access", "read", "first"]);
-	const b = await enqueue("alpha", ["second"]);
-	const c = await enqueue("beta", ["--agent", "kimi", "first"]);
-	await w.poll();
-	await w.drain();
-	const first = (await result(a)).session;
-	assert.equal(first.decision, "new");
-	assert.equal(first.access, "read");
-	assert.equal((await api(s, `/jobs/${b}`)).status, "queued");
-	const kimi = (await result(c)).session;
-	assert.equal(kimi.agent, "kimi");
-	assert.notEqual(kimi.thread, first.thread);
-	const w2 = start(opts);
-	const d = await enqueue("beta", ["second"]);
-	await w2.poll();
-	await w2.drain();
-	assert.deepEqual((await result(b)).session, { ...first, decision: "follow" });
-	assert.deepEqual((await result(d)).session, { ...kimi, decision: "follow" });
-	for (const args of [
-		["--access", "full"],
-		["--agent", "kimi"],
-		["--effort", "high"],
-	]) {
-		const bad = await enqueue("alpha", [...args, "no"]);
-		await w2.step();
-		assert.equal((await result(bad)).ok, false);
-	}
-	assert.equal(calls.length, 4);
-	assert.throws(() => makeTask("chat", "alpha", ["--desktop", "bad"]));
+	const first = await enqueue("butterfly", [
+		"--agent",
+		"codex",
+		"--cwd",
+		projectDir,
+		"one",
+	]);
+	const second = await enqueue("butterfly", ["two"]);
+	const w1 = start({ trustedSender: publicId(key), run });
+	await w1.poll();
+	await w1.drain();
+	await w1.poll();
+	await w1.drain();
+	const r1 = await result(first),
+		r2 = await result(second);
+	assert.equal(r1.session.decision, "new");
+	assert.equal(r2.session.decision, "follow");
+	assert.equal(r1.session.thread, r2.session.thread);
+	assert.equal(r1.session.cwd, realProject);
+	assert.equal(r2.session.cwd, realProject);
+	// Restart worker and send conflicting agent
+	const w2 = start({ trustedSender: publicId(key), run });
+	const bad = await enqueue("butterfly", ["--agent", "kimi", "three"]);
+	await w2.step();
+	const r3 = await result(bad);
+	assert.equal(r3.ok, false);
+	assert.match(r3.text, /不匹配/);
 });

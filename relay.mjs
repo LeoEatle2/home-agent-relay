@@ -13,6 +13,7 @@ import {
 } from "./protocol.mjs";
 import { relay } from "./server.mjs";
 import {
+	controlActions,
 	makeTask,
 	parseParallel,
 	publicId,
@@ -32,6 +33,14 @@ const config = (role) =>
 			"utf8",
 		),
 	);
+
+const submitCommands = new Set([
+	"run",
+	"chat",
+	"new",
+	"follow",
+	...controlActions,
+]);
 
 async function main() {
 	if (command === "sender-key") {
@@ -102,8 +111,9 @@ async function main() {
 			auto,
 			events: !rest.includes("--once"),
 			managed,
-			completed: (id) => {
-				if (managed && process.connected) process.send({ type: "done", id });
+			completed: (id, stats) => {
+				if (managed && process.connected)
+					process.send({ type: "done", id, ...stats });
 			},
 			write: rest.includes("--write"),
 			trustedSender,
@@ -134,6 +144,8 @@ async function main() {
 					if (msg === "drain") drain();
 					if (!stop.signal.aborted && msg?.type === "jobs") w.offer(msg.ids);
 					if (!stop.signal.aborted && msg?.type === "limit") w.limit(msg.limit);
+					if (msg?.type === "cancel" && typeof msg.target === "string")
+						w.cancel(msg.target);
 					if (msg === "ping") report();
 				});
 				const heartbeat = setInterval(report, 2000);
@@ -151,39 +163,16 @@ async function main() {
 			w.close();
 		}
 	} else if (
-		[
-			"send",
-			"ask",
-			"get",
-			"wait",
-			"run",
-			"chat",
-			"new",
-			"follow",
-			"probe",
-			"status",
-			"restart",
-			"parallel",
-		].includes(command)
+		["send", "ask", "get", "wait"].includes(command) ||
+		submitCommands.has(command)
 	) {
 		const c = config("sender");
 		let id = arg;
-		if (
-			[
-				"run",
-				"chat",
-				"new",
-				"follow",
-				"probe",
-				"status",
-				"restart",
-				"parallel",
-			].includes(command)
-		) {
+		if (submitCommands.has(command)) {
 			id = randomUUID();
 			const task =
 				command === "run"
-					? makeTask("dispatch", `task-${id}`, process.argv.slice(3))
+					? makeTask("new", `task-${id.slice(0, 8)}`, process.argv.slice(3))
 					: makeTask(command, arg, rest);
 			const request = seal(
 				c,
@@ -192,10 +181,9 @@ async function main() {
 			);
 			console.error("消息 ID", id);
 			await api(c, `/jobs/${id}`, { request });
-			if (!["probe", "parallel", "status", "restart"].includes(command))
-				return console.log(id);
+			if (!controlActions.has(command)) return console.log(id);
 		} else if (command === "send" || command === "ask") {
-			throw Error("旧版 send/ask 已停用，请使用签名 chat");
+			throw Error("旧版 send/ask 已停用，请使用签名 chat 或 run");
 		}
 		if (!validId(id)) throw Error("请指定消息 ID");
 		const { status, result } =
@@ -209,7 +197,7 @@ async function main() {
 		if (!reply.ok) process.exitCode = 2;
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | status | restart | parallel N|unlimited | run [--agent AGENT] [TEXT] | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | status | probe | ps [--limit N] | logs TARGET [--tail N] | cancel TARGET | restart | parallel N|unlimited | run [--agent codex|kimi|claude] [--cwd DIR] [--model MODEL] [--effort LEVEL|--persistent] [--access read|write|full] [TEXT] | chat TOPIC [...] [TEXT] | new TOPIC [...] [TEXT] | follow TOPIC [TEXT] | get/wait ID",
 		);
 	}
 }

@@ -27,6 +27,7 @@ async function until(fn, timeout = 15000) {
 		await sleep(30);
 	}
 }
+
 async function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "home-stream-"));
 	const conf = join(dir, "private");
@@ -47,7 +48,7 @@ async function fixture(t) {
 	writeFileSync(join(conf, "home.json"), JSON.stringify(h));
 	const key = senderKey(conf, true),
 		pub = publicId(key);
-	async function submit(action, topic, params) {
+	async function submit(action, topic, params = []) {
 		const id = randomUUID();
 		await api(s, `/jobs/${id}`, {
 			request: seal(
@@ -84,6 +85,7 @@ async function fixture(t) {
 		scans: () => scans,
 	};
 }
+
 test(
 	"SSE role checks, no idle polling, reconnect and ordered follow",
 	{ timeout: 45000 },
@@ -137,9 +139,12 @@ test(
 		assert.ok(f.scans() > before);
 	},
 );
-test("release validation refuses forged, tampered, expired or downgraded packages", async (t) => {
+
+test("release validation uses gzipped bundles and refuses forged, tampered, expired or downgraded packages", async (t) => {
 	const f = await fixture(t);
 	const release = bundle(".", "a".repeat(40), f.key);
+	// Gzipped bundle should be compact (well below 256 KiB limit)
+	assert.ok(Buffer.byteLength(JSON.stringify(release)) < 64 * 1024);
 	assert.ok(validate(release, f.pub));
 	assert.throws(() =>
 		validate({ ...release, body: `${release.body} ` }, f.pub),
@@ -153,8 +158,83 @@ test("release validation refuses forged, tampered, expired or downgraded package
 	await api(f.s, "/release", release);
 	await assert.rejects(api(f.s, "/release", release), /409/);
 });
+
 test(
-	"signed live update drains in-flight work and rolls back before new work",
+	"Supervisor ps, live logs, and cancel operate independently while a CLI task is running",
+	{ timeout: 60000 },
+	async (t) => {
+		const f = await fixture(t);
+		const started = join(f.dir, "started");
+		const bin = join(f.dir, "slow-cli.mjs");
+		writeFileSync(
+			bin,
+			`
+ import {writeFileSync} from "node:fs";
+ import {randomUUID} from "node:crypto";
+ if(process.argv.includes("--version")){console.log("0.178.0");process.exit()}
+ console.log(JSON.stringify({type:"thread.started",thread_id:randomUUID()}));
+ console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"rendering frame 42/768"}}));
+ writeFileSync(${JSON.stringify(started)},"1");
+ setInterval(()=>{}, 1000);
+ `,
+		);
+		const child = spawn(
+			process.execPath,
+			[resolve("relay.mjs"), "worker", f.dir, "--trust-full", f.pub],
+			{
+				env: {
+					...process.env,
+					HOME_AGENT_UPDATES: "1",
+					RELAY_DIR: f.conf,
+					CODEX_BIN: bin,
+					HOME_AGENT_SHOW: "off",
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+		let log = "";
+		for (const stream of [child.stdout, child.stderr])
+			stream.on("data", (d) => {
+				log += d;
+			});
+		f.cleanup.push(async () => {
+			if (child.exitCode === null) {
+				const exited = once(child, "close");
+				child.kill();
+				await exited;
+			}
+			if (t.passed === false) console.log(log);
+		});
+		await until(() => log.includes("Active worker bootstrap"));
+		const jobId = await f.submit("new", "butterfly", ["render 4k"]);
+		await until(() => existsSync(started));
+		// Give log flush a brief moment
+		await sleep(150);
+		const psOut = (await f.result(await f.submit("ps"))).text;
+		assert.match(psOut, /\[running\].*topic=butterfly/);
+		assert.ok(psOut.includes(`id=${jobId}`));
+		assert.match(psOut, /pid=\d+/);
+
+		const logsOut = (await f.result(await f.submit("logs", "butterfly", ["--tail", "20"]))).text;
+		assert.ok(logsOut.includes("rendering frame 42/768"));
+		assert.ok(logsOut.includes(`job=${jobId}`));
+
+		const cancelRes = await f.result(await f.submit("cancel", "butterfly"));
+		assert.equal(cancelRes.ok, true);
+		assert.match(cancelRes.text, /已发送取消指令/);
+
+		const finalJob = await f.result(jobId);
+		assert.equal(finalJob.ok, false);
+		assert.equal(finalJob.cancelled, true);
+		assert.match(finalJob.text, /取消/);
+
+		const psAfter = (await f.result(await f.submit("ps"))).text;
+		assert.match(psAfter, /\[cancelled\].*topic=butterfly/);
+	},
+);
+
+test(
+	"signed live update does not block new tasks during long work, swaps when idle, and rolls back broken builds",
 	{ timeout: 80000 },
 	async (t) => {
 		const f = await fixture(t);
@@ -164,13 +244,16 @@ test(
 		writeFileSync(
 			bin,
 			`
- import {existsSync,writeFileSync} from "node:fs";
+ import {existsSync,readFileSync,writeFileSync} from "node:fs";
  import {randomUUID} from "node:crypto";
  if(process.argv.includes("--version")){console.log("1.0.0");process.exit()}
+ const prompt = readFileSync(0, "utf8");
  console.log(JSON.stringify({type:"thread.started",thread_id:randomUUID()}));
- writeFileSync(${JSON.stringify(marker)},"1");
- while(!existsSync(${JSON.stringify(done)}))await new Promise(r=>setTimeout(r,50));
- console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"ok"}}));
+ if(prompt.includes("long")){
+   writeFileSync(${JSON.stringify(marker)},"1");
+   while(!existsSync(${JSON.stringify(done)}))await new Promise(r=>setTimeout(r,50));
+ }
+ console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"ok:"+prompt}}));
  console.log(JSON.stringify({type:"turn.completed"}));
  `,
 		);
@@ -204,94 +287,31 @@ test(
 			if (t.passed === false) console.log(log);
 		});
 		await until(() => log.includes("Active worker bootstrap"));
-		const id = await f.submit("new", "busy", ["run"]);
+		const longId = await f.submit("new", "busy", ["long"]);
 		await until(() => existsSync(marker));
 		const build = "a".repeat(40);
 		await api(f.s, "/release", bundle(".", build, f.key));
 		await until(() => log.includes("Verified release"));
 		assert.ok(!log.includes(`Active worker ${build}`));
+		// While long task is still running & build is queued for idle window,
+		// unrelated short tasks MUST still be accepted and complete!
+		const quickId = await f.submit("new", "quick", ["fast"]);
+		assert.equal((await f.result(quickId)).text, "ok:fast");
+		assert.ok(!log.includes(`Active worker ${build}`));
+		// Now finish long task -> Supervisor swaps immediately once idle
 		writeFileSync(done, "ok");
-		assert.equal((await f.result(id)).text, "ok");
+		assert.equal((await f.result(longId)).text, "ok:long");
 		await until(() => log.includes(`Active worker ${build}`));
+		// Broken release rolls back cleanly
 		for (const name of modules) copyFileSync(name, join(f.dir, name));
 		writeFileSync(join(f.dir, "relay.mjs"), "process.exit(1)");
 		await api(f.s, "/release", bundle(f.dir, "b".repeat(40), f.key));
 		await until(() => log.includes("reverting"));
 		await until(() => log.split(`Active worker ${build}`).length === 3);
 		const probe = await f.result(await f.submit("probe"));
+		assert.ok(probe.text.includes("v5 cli-only"));
 		assert.ok(probe.text.includes(`build=${build}`));
 		assert.ok(probe.text.includes("events=sse"));
-	},
-);
-
-test(
-	"one planner resumes while independent children run, respects access, rejects forged plans",
-	{ timeout: 30000 },
-	async (t) => {
-		const f = await fixture(t);
-		const master = randomUUID(),
-			seen = [],
-			block = Promise.withResolvers();
-		let thinking = 0;
-		const plans = [];
-		const plan = async (opts) => {
-			assert.equal(opts.sandbox, "read-only");
-			assert.equal(opts.thread, plans.length ? master : undefined);
-			opts.remember(master);
-			assert.equal(++thinking, 1);
-			await sleep(30);
-			const n = plans.push(opts);
-			thinking--;
-			if (n === 3) return '{"tasks":["unsafe"],"access":"full"}';
-			return JSON.stringify({ tasks: n === 1 ? ["one", "two"] : ["three"] });
-		};
-		const run = async (opts) => {
-			assert.equal(opts.sandbox, "read-only");
-			assert.equal(opts.thread, undefined);
-			opts.remember(randomUUID());
-			seen.push(opts);
-			if (opts.message !== "three") await block.promise;
-			return "done";
-		};
-		const start = () =>
-			worker(f.h, join(f.dir, "master.sqlite"), f.dir, {
-				auto: true,
-				trustedSender: f.pub,
-				run,
-				plan,
-			});
-		let w = start();
-		f.cleanup.push(async () => {
-			block.resolve();
-			await w.drain();
-			w.close();
-		});
-		const send = () =>
-			f.submit("dispatch", `master-${randomUUID()}`, [
-				"--access",
-				"read",
-				"route",
-			]);
-		const first = await send();
-		const second = await send();
-		await w.poll();
-		await until(() => seen.length === 3);
-		const y = await f.result(second);
-		assert.ok(y.ok);
-		assert.equal(y.session.coordinator, master);
-		assert.equal(new Set(seen.map((r) => r.cwd)).size, 3);
-		block.resolve();
-		await w.drain();
-		const x = await f.result(first);
-		assert.ok(x.ok);
-		assert.equal(x.session.children.length, 2);
-		assert.notEqual(x.session.children[0].thread, x.session.children[1].thread);
-		w.close();
-		w = start();
-		const bad = await send();
-		await w.step();
-		assert.equal((await f.result(bad)).ok, false);
-		assert.equal(seen.length, 3);
 	},
 );
 

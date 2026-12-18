@@ -1,16 +1,23 @@
-import { mkdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	realpathSync,
+	statSync,
+	unlinkSync,
+} from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
-import { cliAgents, runCli } from "./cli.mjs";
-import { coordinator } from "./coordinator.mjs";
 import {
 	AgentFailure,
-	desktopActivity,
-	desktopAgents,
-	runDesktop,
-} from "./desktop.mjs";
+	CancelledError,
+	cliAgents,
+	killTree,
+	runCli,
+} from "./cli.mjs";
 import {
 	api,
 	bell,
@@ -24,12 +31,15 @@ import {
 	validTopic,
 } from "./protocol.mjs";
 import {
+	controlActions,
 	parseParallel,
 	permissions,
 	settings,
 	trust,
 	verified,
 } from "./sessions.mjs";
+
+const maxLogBytes = 2 * 1024 * 1024;
 
 async function approve(topic, message, sandbox) {
 	if (!process.stdin.isTTY) return false;
@@ -46,8 +56,55 @@ async function approve(topic, message, sandbox) {
 	}
 }
 
+function createLogger(logDir, jobId) {
+	mkdirSync(logDir, { recursive: true, mode: 0o700 });
+	const file = join(logDir, `${jobId}.log`);
+	let written = 0;
+	let truncated = false;
+	return (line) => {
+		if (truncated) return;
+		const entry = `${new Date().toISOString()} ${printable(line)}\n`;
+		const size = Buffer.byteLength(entry);
+		if (written + size > maxLogBytes) {
+			truncated = true;
+			try {
+				appendFileSync(
+					file,
+					`${new Date().toISOString()} [log truncated at 2 MiB]\n`,
+					{ mode: 0o600 },
+				);
+			} catch {
+				/* ignore */
+			}
+			return;
+		}
+		written += size;
+		try {
+			appendFileSync(file, entry, { mode: 0o600 });
+		} catch {
+			/* ignore */
+		}
+	};
+}
+
+function pruneLogs(logDir) {
+	if (!existsSync(logDir)) return;
+	const cutoff = Date.now() - 7 * 86400000;
+	for (const name of readdirSync(logDir)) {
+		if (!name.endsWith(".log")) continue;
+		const full = join(logDir, name);
+		try {
+			if (statSync(full).mtimeMs < cutoff) unlinkSync(full);
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
 export function worker(config, file, directory, options = {}) {
 	const cwd = realpathSync(directory);
+	const logDir = options.logDir ?? join(dirname(file), "logs");
+	pruneLogs(logDir);
 	const trusted =
 		options.trustedSender === undefined ? null : trust(options.trustedSender);
 	if (trusted && (!options.auto || options.write))
@@ -59,6 +116,7 @@ export function worker(config, file, directory, options = {}) {
 			? undefined
 			: parseParallel(options.parallel);
 	const running = new Map();
+	const activeProcs = new Map();
 	const wake = bell();
 	const hints = new Map();
 	let parallelApi = false;
@@ -74,8 +132,21 @@ export function worker(config, file, directory, options = {}) {
 	}
 	const db = new DatabaseSync(file);
 	db.exec(`PRAGMA busy_timeout=3000;
-    CREATE TABLE IF NOT EXISTS topics (topic TEXT PRIMARY KEY, thread TEXT, cwd TEXT, sandbox TEXT);
-    CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, claim TEXT, started INTEGER DEFAULT 0, result TEXT)`);
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS topics (topic TEXT PRIMARY KEY, thread TEXT, cwd TEXT, sandbox TEXT, session TEXT);
+    CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, claim TEXT, started INTEGER DEFAULT 0, result TEXT);
+    CREATE TABLE IF NOT EXISTS tasks (
+      job_id TEXT PRIMARY KEY,
+      topic TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      status TEXT NOT NULL,
+      pid INTEGER,
+      thread TEXT,
+      cwd TEXT,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      summary TEXT
+    )`);
 	if (
 		!db
 			.prepare("PRAGMA table_info(topics)")
@@ -83,10 +154,12 @@ export function worker(config, file, directory, options = {}) {
 			.some((c) => c.name === "session")
 	)
 		db.exec("ALTER TABLE topics ADD COLUMN session TEXT");
+	// Mark any running tasks left behind by a previous crashed worker.
+	db.prepare(
+		"UPDATE tasks SET status='interrupted', finished_at=?, summary='工作端重启，状态未知' WHERE status='running'",
+	).run(Date.now());
+
 	let parallel = 1;
-	const dispatch = trusted
-		? coordinator(db, cwd, options.trustedSender, options.plan)
-		: undefined;
 	const waiting = [];
 	let active = 0;
 	function releaseCapacity() {
@@ -129,6 +202,19 @@ export function worker(config, file, directory, options = {}) {
 	}
 	const available = () =>
 		parallel === "unlimited" ? Infinity : Math.max(0, parallel - running.size);
+
+	function cancel(target) {
+		let matched = [];
+		for (const [jobId, entry] of activeProcs) {
+			if (jobId === target || entry.topic === target) {
+				entry.controller.abort();
+				if (entry.pid) killTree(entry.pid);
+				matched.push({ jobId, topic: entry.topic, pid: entry.pid });
+			}
+		}
+		return matched;
+	}
+
 	function decode(job) {
 		let task;
 		try {
@@ -149,44 +235,54 @@ export function worker(config, file, directory, options = {}) {
 		}
 		return { task, controlled };
 	}
+
+	function resolveCustomCwd(requested) {
+		if (!isAbsolute(requested))
+			throw new AgentFailure("工作目录 --cwd 必须是本机绝对路径");
+		let real;
+		try {
+			real = realpathSync(requested);
+			if (!statSync(real).isDirectory())
+				throw new AgentFailure(`工作目录不存在或不是文件夹：${requested}`);
+		} catch (e) {
+			if (e instanceof AgentFailure) throw e;
+			throw new AgentFailure(`工作目录不可访问：${requested}`);
+		}
+		return real;
+	}
+
 	async function execute(job) {
 		const decoded = decode(job);
 		if (decoded.ok === false) return decoded;
 		const { task, controlled } = decoded;
-		if (
-			controlled &&
-			(["status", "restart"].includes(task.action) ||
-				(options.managed && ["parallel", "probe"].includes(task.action)))
-		)
-			return { ok: false, text: "此命令需要独立 Supervisor" };
-		if (controlled && task.action === "parallel") {
-			if (!parallelApi)
-				return { ok: false, text: "服务端或单次工作端不支持并行调度" };
-			setLimit(task.limit);
-			return {
-				ok: true,
-				text: `parallel=${parallel}; running=${running.size}`,
-			};
-		}
-		if (controlled && task.action === "probe") {
-			const [windows, cli] = await Promise.all([desktopAgents(), cliAgents()]);
-			const { waiting, background } = desktopActivity();
-			const routes = [
-				...cli.map((s) => s.split("@")[0]),
-				...windows.filter((name) => !["codex", "kimi"].includes(name)),
-			];
-			return {
-				ok: true,
-				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto; coordinator=codex; active=${active}; events=${options.events ? "sse" : "manual"}; build=${process.env.HOME_AGENT_BUILD || "local"}; updates=${options.managed ? "signed" : "off"}`,
-			};
+		if (controlled && controlActions.has(task.action)) {
+			if (
+				options.managed ||
+				["status", "restart", "ps", "logs", "cancel"].includes(task.action)
+			)
+				return { ok: false, text: "此控制命令需要独立 Supervisor 运行" };
+			if (task.action === "parallel") {
+				if (!parallelApi)
+					return { ok: false, text: "服务端或单次工作端不支持并行调度" };
+				setLimit(task.limit);
+				return {
+					ok: true,
+					text: `parallel=${parallel}; running=${running.size}`,
+				};
+			}
+			if (task.action === "probe") {
+				const cli = await cliAgents();
+				const routes = cli.map((s) => s.split("@")[0]);
+				return {
+					ok: true,
+					text: `v5 cli-only; parallel=${parallelApi ? parallel : 1}; running=${running.size}; active=${active}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; chat=auto; cwd=supported; events=${options.events ? "sse" : "manual"}; build=${process.env.HOME_AGENT_BUILD || "local"}; updates=off`,
+				};
+			}
 		}
 		if (!task) return { ok: false, text: "消息无效" };
-		if (controlled && task.action === "dispatch")
-			return dispatch(task, job.id, (child, request) =>
-				executeTask(child, request, true),
-			);
 		return executeTask(job, task, controlled);
 	}
+
 	async function executeTask(job, task, controlled) {
 		const { topic, message, created } = task;
 		if (
@@ -199,45 +295,49 @@ export function worker(config, file, directory, options = {}) {
 			return { ok: false, text: "请求无效或超过 24 小时，未执行" };
 		}
 		const old = db.prepare("SELECT * FROM topics WHERE topic=?").get(topic);
-		let transport = "desktop",
-			display,
+		let display,
 			profile,
 			workdir = cwd,
+			customCwd = false,
 			permission = sandbox;
 		if (controlled) {
 			if (task.action === "new" || (task.action === "chat" && !old)) {
 				if (old)
 					return {
 						ok: false,
-						text: "话题已存在，请换名新开或使用 follow 续聊",
+						text: "话题已存在，请换名新开或使用 follow / chat 续聊",
 					};
 				profile = settings(task.profile);
-				if (!task.desktopOnly && (!profile.agent || profile.agent === "kimi"))
-					transport = "cli";
-				workdir = join(cwd, `session-${job.id}`);
-				mkdirSync(workdir, { mode: 0o700 });
+				if (task.cwd) {
+					try {
+						workdir = resolveCustomCwd(task.cwd);
+					} catch (e) {
+						return { ok: false, text: e.message };
+					}
+					customCwd = true;
+				} else {
+					workdir = join(cwd, `session-${job.id}`);
+					mkdirSync(workdir, { mode: 0o700 });
+				}
 			} else {
 				if (!old?.session)
-					return { ok: false, text: "找不到已签名的会话，请使用 new" };
+					return { ok: false, text: "找不到已签名的会话，请使用 new 或 chat" };
 				const saved = JSON.parse(old.session);
-				if (
-					!["desktop", "cli"].includes(saved.transport) ||
-					(task.desktopOnly && saved.transport !== "desktop")
-				)
-					return { ok: false, text: "旧版话题或执行方式不匹配，请另开话题" };
-				if (
-					saved.owner !== options.trustedSender ||
-					dirname(old.cwd) !== cwd ||
-					realpathSync(old.cwd) !== old.cwd
-				)
-					return { ok: false, text: "签名方或工作目录不匹配" };
-
-				transport = saved.transport;
+				if (saved.transport !== "cli")
+					return { ok: false, text: "旧版桌面话题已停用，请另开新话题" };
+				if (saved.owner !== options.trustedSender)
+					return { ok: false, text: "签名方不匹配" };
+				if (!existsSync(old.cwd) || realpathSync(old.cwd) !== old.cwd)
+					return { ok: false, text: "原工作目录不存在或已变更" };
+				if (!saved.customCwd && dirname(old.cwd) !== cwd)
+					return { ok: false, text: "默认工作目录不匹配" };
 				profile = settings(saved.profile);
+				customCwd = Boolean(saved.customCwd);
 				if (task.action === "chat") {
 					const current = { agent: "codex", ...profile };
 					if (
 						!old.thread ||
+						(task.cwd && realpathSync(task.cwd) !== old.cwd) ||
 						Object.entries(task.profile).some(([k, v]) => current[k] !== v)
 					)
 						return {
@@ -247,7 +347,10 @@ export function worker(config, file, directory, options = {}) {
 				}
 				workdir = old.cwd;
 			}
-			permission = profile.agent ? "native" : permissions.get(profile.access);
+			permission =
+				profile.access === "native"
+					? "native"
+					: permissions.get(profile.access);
 			if (!permission || (old && old.sandbox !== permission))
 				return { ok: false, text: "权限不匹配" };
 		} else if (
@@ -262,6 +365,15 @@ export function worker(config, file, directory, options = {}) {
 		) {
 			return { ok: false, text: "Windows 端未批准" };
 		}
+		const agentName = profile?.agent ?? "codex";
+		const log = createLogger(logDir, job.id);
+		log(
+			`[start] topic=${topic} agent=${agentName} cwd=${workdir} action=${task.action ?? "legacy"}`,
+		);
+		db.prepare(
+			"INSERT OR REPLACE INTO tasks(job_id,topic,agent,status,pid,thread,cwd,started_at,finished_at,summary) VALUES(?,?,?,'running',NULL,?,?,?,NULL,NULL)",
+		).run(job.id, topic, agentName, old?.thread ?? null, workdir, Date.now());
+
 		let thread = old?.thread;
 		const remember = (id) => {
 			if (thread && thread !== id) throw Error("会话 ID 不匹配");
@@ -276,12 +388,14 @@ export function worker(config, file, directory, options = {}) {
 					profile
 						? JSON.stringify({
 								owner: options.trustedSender,
-								transport,
+								transport: "cli",
+								customCwd,
 								profile,
 							})
 						: null,
 				);
 			thread = id;
+			db.prepare("UPDATE tasks SET thread=? WHERE job_id=?").run(id, job.id);
 		};
 		const metadata = () =>
 			profile
@@ -294,15 +408,18 @@ export function worker(config, file, directory, options = {}) {
 							display,
 							thread,
 							cwd: workdir,
-							transport,
+							transport: "cli",
 							...profile,
 						},
 					}
 				: {};
+
+		const controller = new AbortController();
+		const entry = { topic, controller, pid: null };
+		activeProcs.set(job.id, entry);
 		let text;
 		try {
-			const runner = transport === "cli" ? runCli : runDesktop;
-			text = await limited(options.run ?? runner, {
+			text = await limited(options.run ?? runCli, {
 				show: options.show,
 				displayed: (status) => {
 					display = status;
@@ -314,22 +431,52 @@ export function worker(config, file, directory, options = {}) {
 				thread,
 				message,
 				remember,
-				profile,
+				profile: profile ?? { model: "gpt-6.3-astra", effort: "default", access: "read" },
+				signal: controller.signal,
+				onLog: log,
+				onProcess: (pid) => {
+					entry.pid = pid;
+					log(`[pid] ${pid}`);
+					db.prepare("UPDATE tasks SET pid=? WHERE job_id=?").run(pid, job.id);
+				},
 			});
 		} catch (err) {
-			if (err instanceof AgentFailure)
+			if (err instanceof CancelledError) {
+				log("[cancelled] 任务已取消");
+				db.prepare(
+					"UPDATE tasks SET status='cancelled', finished_at=?, summary='已取消' WHERE job_id=?",
+				).run(Date.now(), job.id);
+				return { ok: false, cancelled: true, ...metadata(), text: err.message };
+			}
+			if (err instanceof AgentFailure) {
+				log(`[error] ${err.message}`);
+				db.prepare(
+					"UPDATE tasks SET status='failed', finished_at=?, summary=? WHERE job_id=?",
+				).run(Date.now(), err.message.slice(0, 200), job.id);
 				return { ok: false, ...metadata(), text: err.message };
+			}
+			log(`[crash] ${err?.message || err}`);
+			db.prepare(
+				"UPDATE tasks SET status='failed', finished_at=?, summary=? WHERE job_id=?",
+			).run(Date.now(), String(err?.message || err).slice(0, 200), job.id);
 			throw err;
+		} finally {
+			activeProcs.delete(job.id);
 		}
+		log(`[done] replyLength=${text.length}`);
+		db.prepare(
+			"UPDATE tasks SET status='done', finished_at=?, summary=? WHERE job_id=?",
+		).run(Date.now(), text.slice(0, 200), job.id);
 		return {
 			ok: true,
 			...metadata(),
 			text:
 				Buffer.byteLength(JSON.stringify(text)) > 160000
-					? `${text.slice(0, 24000)}\n[回复过长，已截断]`
+					? `${text.slice(0, 24000)}\n[回复过长，已截断；完整日志可用 home-agent logs ${job.id} 查看]`
 					: text,
 		};
 	}
+
 	async function step() {
 		const job = await api(config, "/next");
 		if (!job) return false;
@@ -350,13 +497,12 @@ export function worker(config, file, directory, options = {}) {
 		await api(config, path, { claim });
 		let result = cached;
 		if (!result) {
-			// Persist before calling the agent. After a crash the user checks the session instead of replaying a write.
 			const first = db
 				.prepare("UPDATE receipts SET started=1 WHERE id=? AND started=0")
 				.run(job.id).changes;
 			let answer = {
 				ok: false,
-				text: "上次执行中断，状态不明。请先检查本地会话，没有自动重跑。",
+				text: "上次执行中断，状态不明。请先检查本地会话或运行 home-agent logs 查看，没有自动重跑。",
 			};
 			if (first) {
 				try {
@@ -365,7 +511,7 @@ export function worker(config, file, directory, options = {}) {
 					console.error("本地执行失败", printable(err.message));
 					answer = {
 						ok: false,
-						text: "Agent 执行出错，请查看 Windows 端。未自动重跑。",
+						text: "Agent 执行出错，请查看 Windows 端或运行 home-agent logs。未自动重跑。",
 					};
 				}
 			}
@@ -376,8 +522,6 @@ export function worker(config, file, directory, options = {}) {
 		return true;
 	}
 
-	// One poller owns the SQLite lock. Agents run concurrently, but a lane
-	// stays reserved through result upload. Failed uploads replay only the receipt.
 	async function poll(signal) {
 		if (!trusted) return step();
 		let ids;
@@ -393,8 +537,6 @@ export function worker(config, file, directory, options = {}) {
 		parallelApi = true;
 		const pending = new Set(ids);
 		for (const id of hints.keys()) if (!pending.has(id)) hints.delete(id);
-		// Snapshot lane reservations so a task that finishes during this scan
-		// cannot allow a later follow-up to overtake an earlier one.
 		const busy = new Set([...running.values()].map((r) => r.lane));
 		let slots = available();
 		let started = false;
@@ -408,10 +550,10 @@ export function worker(config, file, directory, options = {}) {
 			if (job.id !== id) throw Error("待办 ID 不匹配");
 			const { task, controlled } = decode(job);
 			if (
+				!options.managed &&
 				controlled &&
 				(task.action === "probe" || task.action === "parallel")
 			) {
-				// Controls are authenticated and serialized, even when every slot is busy.
 				await handle(job);
 				if (task.action === "parallel") wake.ring();
 				slots = available();
@@ -425,30 +567,28 @@ export function worker(config, file, directory, options = {}) {
 			slots--;
 			started = true;
 			const promise = handle(job)
-				.then(() => {
-					if (options.managed) {
-						offers = offers.filter((x) => x !== id);
-						options.completed?.(id);
-					}
-				})
 				.catch((err) => {
 					console.error("任务回执异常", id, printable(err.message));
 					return pause(5000);
 				})
 				.finally(() => {
 					running.delete(id);
+					if (options.managed) {
+						offers = offers.filter((x) => x !== id);
+						options.completed?.(id, { running: running.size, active });
+					}
 					wake.ring();
 				});
 			running.set(id, { lane, promise });
 		}
 		return started;
 	}
+
 	async function watch(signal) {
 		const controller = new AbortController();
 		const stopped = AbortSignal.any([controller.signal, signal]);
 		stopped.addEventListener("abort", wake.ring, { once: true });
 		let failure;
-		// Managed workers have no SSE connection and never list the cloud queue.
 		const stream = options.managed
 			? Promise.resolve()
 			: subscribe(config, "/events", stopped, wake.ring).catch((error) => {
@@ -475,8 +615,10 @@ export function worker(config, file, directory, options = {}) {
 			await stream;
 		}
 	}
+
 	return {
 		watch,
+		cancel,
 		offer(ids) {
 			if (!options.managed || !Array.isArray(ids) || !ids.every(validId))
 				throw Error("无效任务通知");
@@ -488,7 +630,16 @@ export function worker(config, file, directory, options = {}) {
 			wake.ring();
 		},
 		snapshot() {
-			return { parallel, running: running.size, active, ...desktopActivity() };
+			return {
+				parallel,
+				running: running.size,
+				active,
+				tasks: [...activeProcs.entries()].map(([id, e]) => ({
+					id,
+					topic: e.topic,
+					pid: e.pid,
+				})),
+			};
 		},
 		step,
 		poll,

@@ -13,13 +13,25 @@ export function relay(config, file, tls) {
 		"CREATE TABLE IF NOT EXISTS releases (slot INTEGER PRIMARY KEY, seq INTEGER, envelope TEXT)",
 	);
 	const subscribers = new Map();
+	function safeWrite(res, chunk) {
+		if (res.destroyed || res.writableEnded || res.writableLength > 65536) {
+			subscribers.delete(res);
+			res.destroy();
+			return;
+		}
+		try {
+			res.write(chunk);
+		} catch {
+			subscribers.delete(res);
+			res.destroy();
+		}
+	}
 	function broadcast(target, event) {
 		for (const [res, channel] of subscribers)
-			if (channel === target && !res.write(`data: ${event}\n\n`)) res.destroy();
+			if (channel === target) safeWrite(res, `data: ${event}\n\n`);
 	}
 	const heartbeat = setInterval(() => {
-		for (const res of subscribers.keys())
-			if (!res.write(": ping\n\n")) res.destroy();
+		for (const res of subscribers.keys()) safeWrite(res, ": ping\n\n");
 	}, 25000).unref();
 	const prune = () =>
 		db

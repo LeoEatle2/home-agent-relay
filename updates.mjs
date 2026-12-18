@@ -1,4 +1,4 @@
-// A signed release is a fixed set of source files, never a shell command or URL.
+// A signed release is a fixed gzipped set of source files, never a shell command or URL.
 
 import { fork } from "node:child_process";
 import { createHash, sign, verify } from "node:crypto";
@@ -14,6 +14,7 @@ import {
 import { dirname, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { startControl } from "./control.mjs";
 import { api, maxBody } from "./protocol.mjs";
 import { trust } from "./sessions.mjs";
@@ -26,26 +27,27 @@ export const modules = [
 	"sessions.mjs",
 	"agents.mjs",
 	"cli.mjs",
-	"desktop.mjs",
-	"desktop.ps1",
 	"updates.mjs",
-	"coordinator.mjs",
 	"control.mjs",
 ];
 const digest = (str) => createHash("sha256").update(str).digest("hex");
 const bytes = (body) => Buffer.from(`home-agent/windows-release/v1\n${body}`);
 const lifetime = 30 * 86400000;
+const maxUnpackedBytes = 1024 * 1024;
+
 export function bundle(directory, revision, key, seq = Date.now()) {
 	const files = Object.fromEntries(
 		modules.map((name) => [name, readFileSync(join(directory, name), "utf8")]),
 	);
+	const raw = JSON.stringify(files);
+	const gzip = gzipSync(raw, { level: 9 }).toString("base64url");
 	const body = JSON.stringify({
 		seq,
 		revision,
 		expires: seq + lifetime,
-		target: "windows-worker-v2",
-		sha256: digest(JSON.stringify(files)),
-		files,
+		target: "windows-worker-v3",
+		sha256: digest(raw),
+		gzip,
 	});
 	const envelope = {
 		seq,
@@ -56,6 +58,7 @@ export function bundle(directory, revision, key, seq = Date.now()) {
 		throw Error("Release too large");
 	return envelope;
 }
+
 export function validate(
 	envelope,
 	publicKey,
@@ -77,23 +80,31 @@ export function validate(
 	const m = JSON.parse(body);
 	if (
 		m.seq !== seq ||
-		m.target !== "windows-worker-v2" ||
+		m.target !== "windows-worker-v3" ||
 		!/^[a-f0-9]{40}$/.test(m.revision) ||
 		m.expires !== seq + lifetime ||
+		typeof m.gzip !== "string" ||
 		(!installed && (seq > now + 300000 || now >= m.expires))
 	)
 		throw Error("Invalid release manifest or expiry");
+	const rawBuf = gunzipSync(Buffer.from(m.gzip, "base64url"), {
+		maxOutputLength: maxUnpackedBytes,
+	});
+	const raw = rawBuf.toString("utf8");
+	if (digest(raw) !== m.sha256) throw Error("Invalid release checksum");
+	const files = JSON.parse(raw);
 	if (
-		Object.keys(m.files).length !== modules.length ||
+		Object.keys(files).length !== modules.length ||
 		!modules.every(
-			(name) => typeof m.files[name] === "string" && m.files[name].length > 0,
-		) ||
-		digest(JSON.stringify(m.files)) !== m.sha256
+			(name) => typeof files[name] === "string" && files[name].length > 0,
+		)
 	)
 		throw Error("Invalid release files");
-	return m;
+	return { ...m, files };
 }
+
 const base = dirname(fileURLToPath(import.meta.url));
+
 // The original launcher remains the rescue copy. The selected bundle is verified
 // again and materialized into a fresh directory on each restart.
 export async function supervise(config, dir, publicKey, args, initial) {
@@ -135,6 +146,12 @@ export async function supervise(config, dir, publicKey, args, initial) {
 		lastBeat,
 		health = "starting",
 		assigned = new Set();
+
+	const isIdle = () =>
+		assigned.size === 0 &&
+		(telemetry.running ?? 0) === 0 &&
+		(telemetry.active ?? 0) === 0;
+
 	function send(msg, proc = child) {
 		if (proc?.connected)
 			proc.send(msg, (err) => {
@@ -142,9 +159,14 @@ export async function supervise(config, dir, publicKey, args, initial) {
 			});
 	}
 	function drain() {
-		if (!child) return;
+		if (!child || health === "draining") return;
 		health = "draining";
 		send("drain");
+	}
+	function maybeSwapIfIdle() {
+		if (candidate && health === "ready" && !stopping && isIdle()) {
+			drain();
+		}
 	}
 	const shutdown = () => {
 		stopping = true;
@@ -152,6 +174,7 @@ export async function supervise(config, dir, publicKey, args, initial) {
 	};
 	process.once("SIGTERM", shutdown);
 	process.once("SIGINT", shutdown);
+
 	async function check() {
 		if (stopping || candidate) return;
 		if (checking) {
@@ -166,9 +189,9 @@ export async function supervise(config, dir, publicKey, args, initial) {
 			console.log(
 				"Verified release",
 				candidate.revision,
-				"waiting for active tasks",
+				isIdle() ? "activating now" : "queued for idle window",
 			);
-			if (health === "ready") drain();
+			maybeSwapIfIdle();
 		} catch (e) {
 			console.error("Update check failed", e.message);
 			if (!stopping) {
@@ -183,7 +206,8 @@ export async function supervise(config, dir, publicKey, args, initial) {
 			}
 		}
 	}
-	const control = startControl(config, store, publicKey, {
+
+	const control = startControl(config, dir, store, publicKey, {
 		initial,
 		check,
 		shutdown,
@@ -203,17 +227,27 @@ export async function supervise(config, dir, publicKey, args, initial) {
 				if (health === "ready") drain();
 			}
 		},
+		cancel: (target) => {
+			if (child) send({ type: "cancel", target });
+		},
 		limit: (value) => {
 			if (health === "ready") send({ type: "limit", limit: value });
 		},
 		offer: (ids) => {
 			const pending = new Set(ids);
 			for (const id of assigned) if (!pending.has(id)) assigned.delete(id);
-			if (health !== "ready" || stopping || restart || candidate) return;
+			// While a candidate is queued and worker is busy, keep accepting normal jobs
+			// so a multi-hour render does not stall unrelated tasks. Swap as soon as idle.
+			if (health !== "ready" || stopping || restart) return;
+			if (candidate && isIdle()) {
+				drain();
+				return;
+			}
 			for (const id of ids) assigned.add(id);
 			if (ids.length) send({ type: "jobs", ids });
 		},
 	});
+
 	function launch(build, trial) {
 		return new Promise((resolve) => {
 			current = build;
@@ -240,12 +274,7 @@ export async function supervise(config, dir, publicKey, args, initial) {
 			}, 45000);
 			const watchdog = setInterval(() => {
 				if (!ready || Date.now() - lastBeat < 15000) return;
-				// Only terminate our own stalled process when no task could be executing.
-				if (
-					assigned.size === 0 &&
-					telemetry.running === 0 &&
-					telemetry.active === 0
-				) {
+				if (isIdle()) {
 					console.error("Unresponsive idle worker; restarting");
 					restart = true;
 					proc.kill("SIGKILL");
@@ -256,12 +285,19 @@ export async function supervise(config, dir, publicKey, args, initial) {
 				if (proc !== child || !message || typeof message !== "object") return;
 				if (message.type === "done") {
 					assigned.delete(message.id);
+					if (typeof message.running === "number")
+						telemetry = { ...telemetry, running: message.running, active: message.active };
+					maybeSwapIfIdle();
 					return;
 				}
 				if (!["ready", "heartbeat"].includes(message.type)) return;
 				lastBeat = Date.now();
 				telemetry = message;
-				if (message.type !== "ready" || ready || stopping) return;
+				if (message.type === "heartbeat") {
+					maybeSwapIfIdle();
+					return;
+				}
+				if (ready || stopping) return;
 				clearTimeout(deadline);
 				if (trial) {
 					try {
@@ -281,7 +317,7 @@ export async function supervise(config, dir, publicKey, args, initial) {
 				console.log("Active worker", build.revision);
 				const value = control.limit();
 				if (value) send({ type: "limit", limit: value });
-				if (candidate || restart) drain();
+				if (restart || (candidate && isIdle())) drain();
 				else {
 					control.refresh();
 					void check();
@@ -301,6 +337,7 @@ export async function supervise(config, dir, publicKey, args, initial) {
 			});
 		});
 	}
+
 	let failures = 0;
 	try {
 		let build = prepare(state.current, true),

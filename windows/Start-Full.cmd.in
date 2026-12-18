@@ -1,14 +1,14 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Home Agent Relay v4 - signed full access + updates
+title Home Agent Relay v5 - Supervisor + CLI Runners
 set "RELAY_DIR=%LOCALAPPDATA%\HomeCodexRelay"
 set "TASK_DIR=%USERPROFILE%\HomeCodexTasks"
 set "SENDER=__PUBLIC_KEY__"
 echo This worker accepts signed FULL ACCESS tasks from this Mac:
 echo %SENDER%
-echo New Codex and Kimi Code tasks use CLI sessions with desktop display.
-echo Updates signed by this Mac are installed between tasks.
+echo Codex, Kimi Code and Claude Code run via native CLI with best-effort desktop view.
+echo Supervisor owns SSE, status/ps/logs/cancel, and signed live updates.
 echo Stop with Ctrl+C. No administrator account or startup service is needed.
 if not exist "%RELAY_DIR%\home.json" (
   echo Existing pairing missing. Use the original installer first.
