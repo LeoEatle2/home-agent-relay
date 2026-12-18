@@ -3,12 +3,42 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 app=/opt/home-relay
-if [ -e "$app/installed" ]; then exit 0; fi
 meta() {
   curl --noproxy '*' -fsS --retry 5 -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/$1"
 }
 ip=$(meta network-interfaces/0/access-configs/0/external-ip)
 [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+if [ -e "$app/installed" ]; then
+  # A reboot may update only the program. Keep TLS, credentials and SQLite in place.
+  cd "$app"
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  meta attributes/relay-bundle | base64 -d > "$stage/bundle.tgz"
+  sum=$(sha256sum "$stage/bundle.tgz" | cut -d' ' -f1)
+  if [ -f bundle.sha256 ] && [ "$(cat bundle.sha256)" = "$sum" ]; then exit 0; fi
+  tar -xzf "$stage/bundle.tgz" -C "$stage" --no-same-owner
+  for module in "$stage"/*.mjs; do ./node --check "$module"; done
+  (cd "$stage"; "$app/node" --input-type=module -e 'import "./server.mjs";import "./worker.mjs";import "./updates.mjs"')
+  backup="$app/backup-$sum"
+  mkdir -p "$backup"
+  cp -n ./*.mjs "$backup/"
+  install -m 644 "$stage"/*.mjs .
+  healthy() {
+    local code
+    code=$(curl --noproxy '*' -sS --retry 6 --retry-connrefused --max-time 6 --cacert tls.crt --connect-to "$ip:443:127.0.0.1:443" -o /dev/null -w '%{http_code}' "https://$ip/next")
+    test "$code" = 401 && systemctl is-active --quiet home-relay.service
+  }
+  if systemctl restart home-relay.service && healthy; then
+    echo "$sum" > bundle.sha256
+    echo "HOME_RELAY_UPDATED $sum" > /dev/ttyS0
+  else
+    install -m 644 "$backup"/*.mjs .
+    systemctl restart home-relay.service
+    echo "HOME_RELAY_ROLLBACK $sum" > /dev/ttyS0
+    exit 1
+  fi
+  exit 0
+fi
 apt-get -o Acquire::Retries=5 update -qq
 apt-get -o Acquire::Retries=5 install -y --no-install-recommends openssl xz-utils ca-certificates
 install -d -m 755 "$app"

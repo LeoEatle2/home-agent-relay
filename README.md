@@ -1,10 +1,14 @@
 # Home Agent Relay
 
-v4 将 Mac 的签名请求交给家里 Windows。Codex 和 Kimi Code 默认在本机 CLI 执行，桌面负责展示。不同话题使用独立目录、默认不限并发，同一话题按顺序执行。Claude、Antigravity、Qoder 仍使用桌面适配器。无需更换云端服务或重新配对。
+v4 将 Mac 的签名请求交给家里 Windows。Codex 和 Kimi Code 默认在本机 CLI 执行，桌面负责展示。不同话题使用独立目录、默认不限并发，同一话题按顺序执行。Claude、Antigravity、Qoder 仍使用桌面适配器。原有配对可以沿用。
+
+## 主入口与独立任务
+
+常驻工作端通过 SSE 接收通知。推荐用 `home-agent run --agent codex "任务"` 或 `home-agent run --agent kimi "任务"`，每次任务新建独立会话。明确要续聊时使用回执中的话题。参见[签名发布、部署和自动回滚](docs/push-and-updates.md)。
 
 ## 由 Windows 选择会话
 
-当 `home-agent probe` 返回 `chat=auto`，默认使用 `chat`。Mac 只传话题、消息和明确指定的选项。Windows 在轮到这条消息执行时查本地记录，首次创建，以后沿用会话、目录、Agent 和权限。回执中的 `decision` 表示 new 或 follow。按话题精确匹配，不猜测其他话题。参数冲突时停止，换新话题可另开对话。
+当 `home-agent probe` 返回 `chat=auto`，可用 `chat` 沿用固定话题。Mac 只传话题、消息和明确指定的选项。Windows 在轮到这条消息执行时查本地记录，首次创建，以后沿用会话、目录、Agent 和权限。回执中的 `decision` 表示 new 或 follow。按话题精确匹配，不猜测其他话题。参数冲突时停止，换新话题可另开对话。
 
 ```sh
 home-agent chat butterfly --agent kimi "设计机械蝴蝶"
@@ -92,7 +96,7 @@ Google Compute Engine 上建议使用带持久系统盘的 Linux VM。数据库�
 
 ## 数据和故障恢复
 
-- AES-256-GCM 保护消息正文和回复，服务可见来源 IP、时间、大小、任务 ID 和状态。CLI 或桌面应用可能将明文发送给对应模型服务。没有实时流式输出，Mac 需主动查询。
+- AES-256-GCM 保护消息正文和回复，服务可见来源 IP、时间、大小、任务 ID 和状态。CLI 或桌面应用可能将明文发送给对应模型服务。wait 接收完成通知后取回最终回复，不转发逐字输出。
 - 服务最多保存 5000 个任务，按创建时间保留约 7 天。工作端拒绝超过 24 小时的请求。两端需校准时间。单次请求上限 256 KiB，超长回复截断。
 - 同一个任务 ID 只执行一次。工作端先写执行记录再调用 Agent，重启后重传已缓存回复。执行中断时标记状态不明，不自动重跑。重发新 ID 前先核实原任务。若领取后本地数据库丢失，队列会等待原工作端，应从备份恢复。保留 home.sqlite 和本机 Agent 会话。工作端本地数据库包含历史回执和会话映射，需自行管理保留期。
 

@@ -8,6 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 
 export const secret = () => randomBytes(32).toString("base64url");
 export const hash = (data) => createHash("sha256").update(data).digest("hex");
@@ -122,4 +123,114 @@ export async function api(config, path, data) {
 		chunks.push(chunk);
 	}
 	return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+// Each event is just a wake-up. Re-read durable data after every connection.
+export async function subscribe(config, path, signal, notify) {
+	const url = origin(config.url);
+	const request = url.startsWith("https:") ? httpsRequest : httpRequest;
+	let delay = 500;
+	while (!signal.aborted) {
+		try {
+			const res = await new Promise((resolve, reject) => {
+				const req = request(
+					url + path,
+					{
+						ca: config.ca,
+						signal,
+						agent: false,
+						headers: {
+							Authorization: `Bearer ${config.token}`,
+							Accept: "text/event-stream",
+						},
+					},
+					resolve,
+				);
+				req.setTimeout(65000, () =>
+					req.destroy(Error("SSE heartbeat timeout")),
+				);
+				req.on("error", reject);
+				req.end();
+			});
+			if (
+				res.statusCode !== 200 ||
+				!res.headers["content-type"]?.startsWith("text/event-stream")
+			) {
+				res.destroy();
+				if ([401, 403, 404].includes(res.statusCode))
+					throw Object.assign(Error(`SSE HTTP ${res.statusCode}`), {
+						fatal: true,
+					});
+				throw Error("SSE unavailable");
+			}
+			res.setEncoding("utf8");
+			let buffer = "";
+			for await (const chunk of res) {
+				buffer += chunk;
+				const lines = buffer.split("\n");
+				buffer = lines.pop();
+				if (buffer.length > 256) throw Error("invalid event");
+				for (const line of lines) {
+					if (/^data: (ready|work|result|release)\r?$/.test(line)) {
+						if (line.startsWith("data: ready")) delay = 500;
+						notify(line.slice(6).trim());
+					}
+				}
+			}
+		} catch (err) {
+			if (signal.aborted) return;
+			if (err.fatal) throw err;
+		}
+		if (!signal.aborted)
+			await pause(delay + Math.floor((Math.random() * delay) / 2), undefined, {
+				signal,
+			}).catch(() => {});
+		delay = Math.min(delay * 2, 30000);
+	}
+}
+
+// Coalesce notifications received during a scan without losing the last one.
+export function bell() {
+	let gate = Promise.withResolvers();
+	return {
+		ring: () => gate.resolve(),
+		async wait() {
+			await gate.promise;
+			gate = Promise.withResolvers();
+		},
+	};
+}
+
+export async function waitResult(c, id, signal) {
+	if (!validId(id)) throw Error("Invalid message ID");
+	const stop = new AbortController();
+	const combined = AbortSignal.any([signal, stop.signal]);
+	const wake = bell();
+	let failed;
+	const stream = subscribe(c, `/events/${id}`, combined, wake.ring).catch(
+		(e) => {
+			failed = e;
+			wake.ring();
+		},
+	);
+	combined.addEventListener("abort", wake.ring, { once: true });
+	try {
+		while (!combined.aborted) {
+			await wake.wait();
+			if (combined.aborted) break;
+			if (failed) throw failed;
+			try {
+				const row = await api(c, `/jobs/${id}`);
+				if (row.result) return row;
+			} catch (err) {
+				if (err.status && err.status < 500) throw err;
+				await pause(2000, undefined, { signal: combined }).catch(() => {});
+				wake.ring();
+			}
+		}
+		throw Error(`等待超时，任务未取消。继续查询：home-agent wait ${id}`);
+	} finally {
+		stop.abort();
+		await stream;
+	}
 }

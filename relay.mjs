@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { api, init, open, printable, seal, validId } from "./protocol.mjs";
+
+import {
+	api,
+	init,
+	open,
+	printable,
+	seal,
+	validId,
+	waitResult,
+} from "./protocol.mjs";
 import { relay } from "./server.mjs";
 import {
 	makeTask,
@@ -72,8 +80,27 @@ async function main() {
 			throw Error("请指定工作目录和有效选项");
 		const auto = !!trustedSender || rest.includes("--auto-read");
 		if (!auto && !process.stdin.isTTY) throw Error("逐条确认需要交互终端");
+		const managed = Boolean(
+			process.send && process.env.HOME_AGENT_MANAGED === "1",
+		);
+		if (
+			trustedSender &&
+			process.env.HOME_AGENT_UPDATES === "1" &&
+			!managed &&
+			!rest.includes("--once")
+		) {
+			const { supervise } = await import("./updates.mjs");
+			return supervise(
+				config("home"),
+				dir,
+				trustedSender,
+				process.argv.slice(2),
+			);
+		}
 		const w = worker(config("home"), join(dir, "home.sqlite"), arg, {
 			auto,
+			events: !rest.includes("--once"),
+			managed,
 			write: rest.includes("--write"),
 			trustedSender,
 			parallel,
@@ -89,14 +116,34 @@ async function main() {
 		);
 		try {
 			if (rest.includes("--once")) return await w.step();
-			while (true) {
+			const stop = new AbortController();
+			if (managed) {
+				const active = Promise.withResolvers();
+				process.on("message", (msg) => {
+					if (msg === "activate") active.resolve();
+					if (msg === "drain") {
+						stop.abort();
+						active.resolve();
+					}
+				});
+				process.once("disconnect", () => {
+					stop.abort();
+					active.resolve();
+				});
 				try {
-					if (!(await w.poll()) || trustedSender) await sleep(3000);
-				} catch (err) {
-					console.error(printable(err.message));
-					await sleep(10000);
+					await w.watch(stop.signal, {
+						ready: async () => {
+							process.send?.("ready");
+							await active.promise;
+						},
+						release: () => {
+							if (process.connected) process.send("check");
+						},
+					});
+				} finally {
+					if (process.connected) process.disconnect();
 				}
-			}
+			} else await w.watch(stop.signal);
 		} finally {
 			await w.drain();
 			w.close();
@@ -107,6 +154,7 @@ async function main() {
 			"ask",
 			"get",
 			"wait",
+			"run",
 			"chat",
 			"new",
 			"follow",
@@ -116,9 +164,14 @@ async function main() {
 	) {
 		const c = config("sender");
 		let id = arg;
-		if (["chat", "new", "follow", "probe", "parallel"].includes(command)) {
+		if (
+			["run", "chat", "new", "follow", "probe", "parallel"].includes(command)
+		) {
 			id = randomUUID();
-			const task = makeTask(command, arg, rest);
+			const task =
+				command === "run"
+					? makeTask("new", `task-${id}`, process.argv.slice(3))
+					: makeTask(command, arg, rest);
 			const request = seal(
 				c,
 				`request/${id}`,
@@ -131,24 +184,18 @@ async function main() {
 			throw Error("旧版 send/ask 已停用，请使用签名 chat");
 		}
 		if (!validId(id)) throw Error("请指定消息 ID");
-		const until = Date.now() + 300000;
-		do {
-			const { status, result } = await api(c, `/jobs/${id}`);
-			if (result) {
-				const reply = open(c, `result/${id}`, result);
-				if (reply.session)
-					console.error(printable(JSON.stringify(reply.session)));
-				console.log(printable(reply.text));
-				if (!reply.ok) process.exitCode = 2;
-				return;
-			}
-			if (command === "get") return console.log(status);
-			await sleep(1500);
-		} while (Date.now() < until);
-		throw Error(`等待超时，任务未取消。继续查询：node relay.mjs wait ${id}`);
+		const { status, result } =
+			command === "get"
+				? await api(c, `/jobs/${id}`)
+				: await waitResult(c, id, AbortSignal.timeout(300000));
+		if (!result) return console.log(status);
+		const reply = open(c, `result/${id}`, result);
+		if (reply.session) console.error(printable(JSON.stringify(reply.session)));
+		console.log(printable(reply.text));
+		if (!reply.ok) process.exitCode = 2;
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | run [--agent AGENT] [TEXT] | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
 		);
 	}
 }

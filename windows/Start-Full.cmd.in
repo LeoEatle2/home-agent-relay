@@ -1,13 +1,14 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Home Agent Relay v4 - signed full access
+title Home Agent Relay v4 - signed full access + updates
 set "RELAY_DIR=%LOCALAPPDATA%\HomeCodexRelay"
 set "TASK_DIR=%USERPROFILE%\HomeCodexTasks"
 set "SENDER=__PUBLIC_KEY__"
 echo This worker accepts signed FULL ACCESS tasks from this Mac:
 echo %SENDER%
 echo New Codex and Kimi Code tasks use CLI sessions with desktop display.
+echo Updates signed by this Mac are installed between tasks.
 echo Stop with Ctrl+C. No administrator account or startup service is needed.
 if not exist "%RELAY_DIR%\home.json" (
   echo Existing pairing missing. Use the original installer first.
@@ -21,6 +22,7 @@ if errorlevel 1 (
 node check.mjs
 if errorlevel 1 goto done
 if not exist "%TASK_DIR%" mkdir "%TASK_DIR%"
+set "HOME_AGENT_UPDATES=1"
 node relay.mjs worker "%TASK_DIR%" --trust-full "%SENDER%"
 :done
 pause

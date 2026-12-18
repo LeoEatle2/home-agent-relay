@@ -2,6 +2,6 @@
 set -eu
 export RELAY_DIR="${RELAY_DIR:-$HOME/.home-relay}"
 case "${1:-}" in
-  send|ask|get|wait|chat|new|follow|probe|parallel|sender-key) exec node "$(dirname "$(realpath "$0")")/relay.mjs" "$@" ;;
-  *) echo 'home-agent chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model MODEL] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get|wait ID | probe | parallel N|unlimited | sender-key' >&2; exit 1 ;;
+  send|ask|get|wait|run|chat|new|follow|probe|parallel|sender-key) exec node "$(dirname "$(realpath "$0")")/relay.mjs" "$@" ;;
+  *) echo 'home-agent run [--agent AGENT] [TEXT] | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model MODEL] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get|wait ID | probe | parallel N|unlimited | sender-key' >&2; exit 1 ;;
 esac

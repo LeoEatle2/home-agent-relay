@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as pause } from "node:timers/promises";
 import { cliAgents, runCli } from "./cli.mjs";
 import {
 	AgentFailure,
@@ -11,11 +12,13 @@ import {
 } from "./desktop.mjs";
 import {
 	api,
+	bell,
 	hash,
 	open,
 	printable,
 	seal,
 	secret,
+	subscribe,
 	validId,
 	validTopic,
 } from "./protocol.mjs";
@@ -55,6 +58,7 @@ export function worker(config, file, directory, options = {}) {
 			? undefined
 			: parseParallel(options.parallel);
 	const running = new Map();
+	const wake = bell();
 	const hints = new Map();
 	let parallelApi = false;
 	const sandbox = options.write ? "workspace-write" : "read-only";
@@ -141,7 +145,7 @@ export function worker(config, file, directory, options = {}) {
 			];
 			return {
 				ok: true,
-				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto`,
+				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto; events=${options.events ? "sse" : "manual"}; build=${process.env.HOME_AGENT_BUILD || "local"}; updates=${options.managed ? "signed" : "off"}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
@@ -335,7 +339,7 @@ export function worker(config, file, directory, options = {}) {
 
 	// One poller owns the SQLite lock. Agents run concurrently, but a lane
 	// stays reserved through result upload. Failed uploads replay only the receipt.
-	async function poll() {
+	async function poll(signal) {
 		if (!trusted) return step();
 		let ids;
 		try {
@@ -356,6 +360,7 @@ export function worker(config, file, directory, options = {}) {
 		let slots = available();
 		let started = false;
 		for (const id of ids) {
+			if (signal?.aborted) break;
 			if (running.has(id)) continue;
 			const hint = hints.get(id);
 			if (hint && (busy.has(hint) || slots === 0)) continue;
@@ -369,6 +374,7 @@ export function worker(config, file, directory, options = {}) {
 			) {
 				// Controls are authenticated and serialized, even when every slot is busy.
 				await handle(job);
+				if (task.action === "parallel") wake.ring();
 				slots = available();
 				started = true;
 				continue;
@@ -380,15 +386,57 @@ export function worker(config, file, directory, options = {}) {
 			slots--;
 			started = true;
 			const promise = handle(job)
-				.catch((err) =>
-					console.error("任务回执异常", id, printable(err.message)),
-				)
-				.finally(() => running.delete(id));
+				.catch((err) => {
+					console.error("任务回执异常", id, printable(err.message));
+					return pause(5000);
+				})
+				.finally(() => {
+					running.delete(id);
+					wake.ring();
+				});
 			running.set(id, { lane, promise });
 		}
 		return started;
 	}
+	async function watch(signal, { ready, release } = {}) {
+		const controller = new AbortController();
+		const stopped = AbortSignal.any([controller.signal, signal]);
+		stopped.addEventListener("abort", wake.ring, { once: true });
+		let failure,
+			initialized = false;
+		const stream = subscribe(config, "/events", stopped, (event) => {
+			if (event === "release" || event === "ready") release?.();
+			if (event !== "release") wake.ring();
+		}).catch((error) => {
+			failure = error;
+			wake.ring();
+		});
+		try {
+			while (!stopped.aborted) {
+				await wake.wait();
+				if (stopped.aborted) break;
+				if (failure) throw failure;
+				if (!initialized) {
+					if (ready) await ready();
+					initialized = true;
+				}
+				if (stopped.aborted) break;
+				try {
+					const started = await poll(stopped);
+					if (started && (!trusted || !parallelApi)) wake.ring();
+				} catch (err) {
+					console.error("队列读取失败", printable(err.message));
+					await pause(5000, undefined, { signal: stopped }).catch(() => {});
+					wake.ring();
+				}
+			}
+		} finally {
+			controller.abort();
+			await stream;
+		}
+	}
 	return {
+		watch,
 		step,
 		poll,
 		drain: () => Promise.all([...running.values()].map((r) => r.promise)),

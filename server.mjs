@@ -9,6 +9,18 @@ export function relay(config, file, tls) {
 	db.exec(`CREATE TABLE IF NOT EXISTS jobs (
     id TEXT UNIQUE, created INTEGER, request TEXT, claim TEXT, result TEXT
   )`);
+	db.exec(
+		"CREATE TABLE IF NOT EXISTS releases (slot INTEGER PRIMARY KEY, seq INTEGER, envelope TEXT)",
+	);
+	const subscribers = new Map();
+	function broadcast(target, event) {
+		for (const [res, channel] of subscribers)
+			if (channel === target && !res.write(`data: ${event}\n\n`)) res.destroy();
+	}
+	const heartbeat = setInterval(() => {
+		for (const res of subscribers.keys())
+			if (!res.write(": ping\n\n")) res.destroy();
+	}, 25000).unref();
 	const prune = () =>
 		db
 			.prepare("DELETE FROM jobs WHERE created < ?")
@@ -36,6 +48,27 @@ export function relay(config, file, tls) {
 				const route = req.url;
 				const post = req.method === "POST";
 				if (!post && req.method !== "GET") return reply(405);
+				if (!post && (route === "/events" || route.startsWith("/events/"))) {
+					const target = route === "/events" ? "worker" : route.slice(8);
+					if (sender ? !validId(target) : route !== "/events")
+						return reply(403);
+					if (subscribers.size >= 256) return reply(503);
+					res.writeHead(200, {
+						"Content-Type": "text/event-stream",
+						"Cache-Control": "no-store, no-transform",
+						"X-Accel-Buffering": "no",
+					});
+					subscribers.set(res, target);
+					res.once("close", () => subscribers.delete(res));
+					res.write("data: ready\n\n");
+					return;
+				}
+				if (route === "/release" && !post) {
+					const row = db
+						.prepare("SELECT envelope FROM releases WHERE slot=1")
+						.get();
+					return reply(200, row ? JSON.parse(row.envelope) : null);
+				}
 				if (!sender && !post && route === "/next") {
 					const job = db
 						.prepare(
@@ -66,7 +99,8 @@ export function relay(config, file, tls) {
 					return reply(200, job ?? null);
 				}
 				const id = route.startsWith("/jobs/") && route.slice(6);
-				if (!validId(id)) return reply(404);
+				if (route === "/release" && !sender) return reply(403);
+				if (route !== "/release" && !validId(id)) return reply(404);
 				if (!post) {
 					if (!sender) return reply(403);
 					const row = db
@@ -88,6 +122,23 @@ export function relay(config, file, tls) {
 				}
 				const data = JSON.parse(Buffer.concat(chunks).toString());
 				const box = (v) => typeof v === "string" && /^[\w-]{40,}$/.test(v);
+				if (route === "/release") {
+					if (
+						!Number.isSafeInteger(data?.seq) ||
+						data.seq <= 0 ||
+						!box(data.signature) ||
+						typeof data.body !== "string"
+					)
+						return reply(400);
+					const changed = db
+						.prepare(
+							"INSERT INTO releases VALUES(1,?,?) ON CONFLICT(slot) DO UPDATE SET seq=excluded.seq,envelope=excluded.envelope WHERE excluded.seq>releases.seq",
+						)
+						.run(data.seq, JSON.stringify(data));
+					if (!changed.changes) return reply(409);
+					broadcast("worker", "release");
+					return reply(201);
+				}
 				if (sender) {
 					if (!box(data?.request)) return reply(400);
 					const old = db.prepare("SELECT request FROM jobs WHERE id=?").get(id);
@@ -99,6 +150,7 @@ export function relay(config, file, tls) {
 						Date.now(),
 						data.request,
 					);
+					broadcast("worker", "work");
 					return reply(201);
 				}
 				if (!box(data?.claim) || data.claim.length !== 43) return reply(400);
@@ -116,6 +168,7 @@ export function relay(config, file, tls) {
 						"UPDATE jobs SET result=? WHERE id=? AND claim=? AND (result IS NULL OR result=?)",
 					)
 					.run(data.result, id, hash(data.claim), data.result);
+				if (changed.changes) broadcast(id, "result");
 				return reply(changed.changes ? 200 : 409);
 			} catch (e) {
 				reply(e instanceof SyntaxError ? 400 : 500);
@@ -124,6 +177,7 @@ export function relay(config, file, tls) {
 	);
 	server.on("close", () => {
 		clearInterval(timer);
+		clearInterval(heartbeat);
 		db.close();
 	});
 	return server;
