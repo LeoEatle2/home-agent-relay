@@ -2,7 +2,7 @@
 
 ## 使用
 
-Windows 通过新版 Start-Full.cmd 启动一个常驻的主进程，子工作端建立 SSE 连接。主进程不调用模型。每次 `home-agent run --agent codex "任务"` 或 `home-agent run --agent kimi "任务"` 都有独立话题和 CLI 对话。回执包含话题和原生会话 ID。需要继续时用 `home-agent follow 话题 "补充要求"`。需要让 Windows 按固定话题决定是否续聊时用 `chat`。
+Windows 通过新版 Start-Full.cmd 启动一个常驻的主进程，子工作端建立 SSE 连接。启动器独立管理更新。每次 `home-agent run --agent codex "任务"` 或 `home-agent run --agent kimi "任务"` 先交给同一个只读 Codex 主会话理解和拆分。主会话使用 GPT-6.3 Astra 高强度，会额外消耗 Codex 用量。它会接收本次正文和该签名方最近六项分派的简短结果，包括 Kimi 子任务。主会话只返回指令列表，不能改写签名指定的执行端、权限或目录。每个独立任务新开 CLI 对话，主会话无需等待执行完成。回执包含主会话 ID、各子任务话题和原生会话 ID。直接使用 new 可跳过主会话。需要继续时用 `home-agent follow 话题 "补充要求"`。需要让 Windows 按固定话题决定是否续聊时用 `chat`。
 
 ## 发布
 

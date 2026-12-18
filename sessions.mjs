@@ -93,7 +93,7 @@ export function trust(id) {
 // A v2 worker ignores unknown profile fields. Bind the transport to the
 // signature version so a rollback can never send desktop prompts to exec.
 const version = (action) =>
-	["new", "follow", "chat"].includes(action) ? 4 : 2;
+	["new", "follow", "chat", "dispatch"].includes(action) ? 4 : 2;
 const bytes = (v, id, body) =>
 	Buffer.from(`home-codex/session/v${v}/${id}/${body}`);
 export function signed(key, id, task) {
@@ -128,7 +128,10 @@ export function verified(key, id, envelope) {
 		Math.abs(Date.now() - task.created) > 86400000
 	)
 		throw Error("消息过期");
-	if (task.action === "chat" && (legacyDesktop || task.desktopOnly))
+	if (
+		["chat", "dispatch"].includes(task.action) &&
+		(legacyDesktop || task.desktopOnly)
+	)
 		throw Error("chat 需要支持自动选择会话的工作端");
 	if (task.action === "probe") return task;
 	if (task.action === "parallel")
@@ -140,13 +143,13 @@ export function verified(key, id, envelope) {
 	)
 		throw Error("缺少话题或消息");
 	if (
-		(task.action === "new" || task.action === "chat") &&
+		["new", "chat", "dispatch"].includes(task.action) &&
 		task.profile &&
 		typeof task.profile === "object" &&
 		!Array.isArray(task.profile)
 	) {
 		const normalized = settings(task.profile);
-		if (task.action === "new") task.profile = normalized;
+		if (task.action !== "chat") task.profile = normalized;
 		else if (
 			Object.keys(task.profile).some(
 				(k) => !["agent", "model", "access", "effort"].includes(k),
@@ -175,25 +178,24 @@ export function makeTask(
 	const { values, positionals } = parseArgs({
 		args,
 		allowPositionals: true,
-		options:
-			action === "new" || action === "chat"
-				? {
-						desktop: { type: "boolean" },
-						agent: { type: "string" },
-						model: { type: "string" },
-						effort: { type: "string" },
-						access: { type: "string" },
-						persistent: { type: "boolean" },
-					}
-				: { desktop: { type: "boolean" } },
+		options: ["new", "chat", "dispatch"].includes(action)
+			? {
+					desktop: { type: "boolean" },
+					agent: { type: "string" },
+					model: { type: "string" },
+					effort: { type: "string" },
+					access: { type: "string" },
+					persistent: { type: "boolean" },
+				}
+			: { desktop: { type: "boolean" } },
 	});
 	if (values.persistent && values.effort)
 		throw Error("请只指定 --effort 或 --persistent");
 	if (values.persistent) values.effort = "persistent";
-	if (action === "chat" && values.desktop)
+	if (["chat", "dispatch"].includes(action) && values.desktop)
 		throw Error("桌面模式请使用 new 或 follow");
 	let profile;
-	if (action === "new") profile = settings(values);
+	if (action === "new" || action === "dispatch") profile = settings(values);
 	if (action === "chat") {
 		delete values.persistent;
 		settings(values);

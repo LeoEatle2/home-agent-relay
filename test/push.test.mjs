@@ -223,3 +223,74 @@ test(
 		assert.ok(probe.text.includes("events=sse"));
 	},
 );
+
+test(
+	"one planner resumes while independent children run, respects access, rejects forged plans",
+	{ timeout: 30000 },
+	async (t) => {
+		const f = await fixture(t);
+		const master = randomUUID(),
+			seen = [],
+			block = Promise.withResolvers();
+		let thinking = 0;
+		const plans = [];
+		const plan = async (opts) => {
+			assert.equal(opts.sandbox, "read-only");
+			assert.equal(opts.thread, plans.length ? master : undefined);
+			opts.remember(master);
+			assert.equal(++thinking, 1);
+			await sleep(30);
+			const n = plans.push(opts);
+			thinking--;
+			if (n === 3) return '{"tasks":["unsafe"],"access":"full"}';
+			return JSON.stringify({ tasks: n === 1 ? ["one", "two"] : ["three"] });
+		};
+		const run = async (opts) => {
+			assert.equal(opts.sandbox, "read-only");
+			assert.equal(opts.thread, undefined);
+			opts.remember(randomUUID());
+			seen.push(opts);
+			if (opts.message !== "three") await block.promise;
+			return "done";
+		};
+		const start = () =>
+			worker(f.h, join(f.dir, "master.sqlite"), f.dir, {
+				auto: true,
+				trustedSender: f.pub,
+				run,
+				plan,
+			});
+		let w = start();
+		f.cleanup.push(async () => {
+			block.resolve();
+			await w.drain();
+			w.close();
+		});
+		const send = () =>
+			f.submit("dispatch", `master-${randomUUID()}`, [
+				"--access",
+				"read",
+				"route",
+			]);
+		const first = await send();
+		const second = await send();
+		await w.poll();
+		await until(() => seen.length === 3);
+		const y = await f.result(second);
+		assert.ok(y.ok);
+		assert.equal(y.session.coordinator, master);
+		assert.equal(new Set(seen.map((r) => r.cwd)).size, 3);
+		block.resolve();
+		await w.drain();
+		const x = await f.result(first);
+		assert.ok(x.ok);
+		assert.equal(x.session.children.length, 2);
+		assert.notEqual(x.session.children[0].thread, x.session.children[1].thread);
+		w.close();
+		w = start();
+		const bad = await send();
+		await w.step();
+		assert.equal((await f.result(bad)).ok, false);
+		assert.equal(seen.length, 3);
+	},
+);

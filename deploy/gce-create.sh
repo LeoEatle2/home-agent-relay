@@ -9,7 +9,7 @@ umask 077
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 export COPYFILE_DISABLE=1
-tar -czf - relay.mjs worker.mjs protocol.mjs sessions.mjs agents.mjs cli.mjs desktop.mjs server.mjs updates.mjs deploy/home-relay.service | base64 | tr -d '\n' > "$stage/bundle"
+tar -czf - relay.mjs worker.mjs protocol.mjs sessions.mjs agents.mjs cli.mjs desktop.mjs server.mjs updates.mjs coordinator.mjs deploy/home-relay.service | base64 | tr -d '\n' > "$stage/bundle"
 region=us-central1
 zone=us-central1-a
 gc() { gcloud --project="$PROJECT" compute "$@"; }

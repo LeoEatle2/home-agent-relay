@@ -170,7 +170,7 @@ async function main() {
 			id = randomUUID();
 			const task =
 				command === "run"
-					? makeTask("new", `task-${id}`, process.argv.slice(3))
+					? makeTask("dispatch", `task-${id}`, process.argv.slice(3))
 					: makeTask(command, arg, rest);
 			const request = seal(
 				c,

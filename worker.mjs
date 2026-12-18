@@ -4,6 +4,7 @@ import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
 import { cliAgents, runCli } from "./cli.mjs";
+import { coordinator } from "./coordinator.mjs";
 import {
 	AgentFailure,
 	desktopActivity,
@@ -82,12 +83,36 @@ export function worker(config, file, directory, options = {}) {
 	)
 		db.exec("ALTER TABLE topics ADD COLUMN session TEXT");
 	let parallel = 1;
+	const dispatch = trusted
+		? coordinator(db, cwd, options.trustedSender, options.plan)
+		: undefined;
+	const waiting = [];
+	let active = 0;
+	function releaseCapacity() {
+		while (waiting.length && (parallel === "unlimited" || active < parallel)) {
+			active++;
+			waiting.shift()();
+		}
+	}
+	async function limited(runner, args) {
+		await new Promise((resolve) => {
+			waiting.push(resolve);
+			releaseCapacity();
+		});
+		try {
+			return await runner(args);
+		} finally {
+			active--;
+			releaseCapacity();
+		}
+	}
 	function setLimit(value) {
 		db.prepare("INSERT OR REPLACE INTO concurrency(owner,cap) VALUES(?,?)").run(
 			options.trustedSender,
 			String(value),
 		);
 		parallel = value;
+		releaseCapacity();
 	}
 	if (trusted) {
 		db.exec(
@@ -145,10 +170,17 @@ export function worker(config, file, directory, options = {}) {
 			];
 			return {
 				ok: true,
-				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto; events=${options.events ? "sse" : "manual"}; build=${process.env.HOME_AGENT_BUILD || "local"}; updates=${options.managed ? "signed" : "off"}`,
+				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}; codexDesktop=indexed-parallel; desktopWaiting=${waiting}; desktopBackground=${background}; chat=auto; coordinator=codex; active=${active}; events=${options.events ? "sse" : "manual"}; build=${process.env.HOME_AGENT_BUILD || "local"}; updates=${options.managed ? "signed" : "off"}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
+		if (controlled && task.action === "dispatch")
+			return dispatch(task, job.id, (child, request) =>
+				executeTask(child, request, true),
+			);
+		return executeTask(job, task, controlled);
+	}
+	async function executeTask(job, task, controlled) {
 		const { topic, message, created } = task;
 		if (
 			!validTopic(topic) ||
@@ -263,7 +295,7 @@ export function worker(config, file, directory, options = {}) {
 		let text;
 		try {
 			const runner = transport === "cli" ? runCli : runDesktop;
-			text = await (options.run ?? runner)({
+			text = await limited(options.run ?? runner, {
 				show: options.show,
 				displayed: (status) => {
 					display = status;

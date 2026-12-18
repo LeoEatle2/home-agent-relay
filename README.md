@@ -4,7 +4,7 @@ v4 将 Mac 的签名请求交给家里 Windows。Codex 和 Kimi Code 默认在�
 
 ## 主入口与独立任务
 
-常驻工作端通过 SSE 接收通知。推荐用 `home-agent run --agent codex "任务"` 或 `home-agent run --agent kimi "任务"`，每次任务新建独立会话。明确要续聊时使用回执中的话题。参见[签名发布、部署和自动回滚](docs/push-and-updates.md)。
+常驻工作端通过 SSE 接收通知。推荐用 `home-agent run --agent codex "任务"` 或 `home-agent run --agent kimi "任务"`。看到 `coordinator=codex` 后，run 调用有记忆的只读 Codex 主会话拆解任务，子会话分别执行。主对话会收到任务正文和近期子任务回复摘要。仅希望指定 Agent 直接接收任务时用 new。明确要续聊时使用回执中的话题。参见[签名发布、部署和自动回滚](docs/push-and-updates.md)。
 
 ## 由 Windows 选择会话
 

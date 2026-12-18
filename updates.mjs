@@ -26,6 +26,7 @@ export const modules = [
 	"desktop.mjs",
 	"desktop.ps1",
 	"updates.mjs",
+	"coordinator.mjs",
 ];
 const digest = (str) => createHash("sha256").update(str).digest("hex");
 const bytes = (body) => Buffer.from(`home-agent/windows-release/v1\n${body}`);
