@@ -14,6 +14,7 @@ function Control([string]$type,[string]$title,[int]$y) {
 }
 $new = Control Button 'New chat' 10
 $box = Control TextBox '' 55
+$box.AccessibleName = 'Message'
 $box.Multiline = $true
 $box.Height = 130
 $send = Control Button 'Send' 200

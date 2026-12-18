@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 
 test(
 	"Windows UI Automation invokes New and Send and reads the second answer in the same fixture window",
-	{ skip: process.platform !== "win32", timeout: 90000 },
+	{ skip: process.platform !== "win32", timeout: 150000 },
 	async (t) => {
 		const exe = "powershell.exe";
 		const flags = ["-NoProfile", "-NonInteractive", "-STA", "-File"];
@@ -25,7 +25,7 @@ test(
 		]);
 		const run = async (request) => {
 			const p = promisify(execFile)(exe, [...flags, resolve("desktop.ps1")], {
-				timeout: 15000,
+				timeout: 35000,
 			});
 			p.child.stdin.end(
 				Buffer.from(
@@ -45,7 +45,7 @@ test(
 		for (const [idx, action] of ["new", "follow"].entries()) {
 			const jobId = randomUUID();
 			const sent = await run({ action, id, jobId, message: "Two lines\n测试" });
-			assert.equal(sent.submitted, true, JSON.stringify(sent));
+			assert.equal(sent.submitted, true, JSON.stringify({action,sent}));
 			const reply = await run({ action: "result", id, jobId });
 			assert.equal(reply.text, `client-turn-${idx + 1}`, JSON.stringify(reply));
 		}

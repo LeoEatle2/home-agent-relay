@@ -43,14 +43,21 @@ try {
     $buttons[0].GetCurrentPattern($invoke).Invoke()
   }
   function Editor {
-    $edits = @(Controls $T::Edit | Where-Object {
+    $all = @(Controls $T::Edit) + @(Controls $T::Document)
+    $edits = @($all | Where-Object {
       $_.Current.IsEnabled -and -not $_.Current.IsPassword -and
       $_.Current.Name -notmatch 'Search|Find|搜索|查找' -and $_.GetCurrentPropertyValue($A::IsValuePatternAvailableProperty)
     })
-    if ($edits.Count -ne 1) { Fail 'Expected a single accessible composer' }
+    if ($edits.Count -ne 1) {
+      $n = $all.Count
+      $m = $edits.Count
+      $k = @($window.FindAll($scope,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.ControlType.ProgrammaticName }) -join ','
+      if ($r.fixturePid) { Fail "Expected a single accessible composer ($m of $n): $k" }
+      Fail "Expected a single accessible composer ($m of $n)"
+    }
     return $edits[0].GetCurrentPattern($value)
   }
-  function Texts { @(Controls $T::Text | ForEach-Object { $_.Current.Name }) }
+  function Texts { @(Controls $T::Text | ForEach-Object { $_.Current.Name -split "\r?\n" }) }
   function Idle {
     if (@(Buttons '^(Stop|Stop generating|Stop response|Interrupt|停止|停止生成|停止响应|中断)(\s.*)?$').Count -gt 0) { Fail 'The selected client is busy' }
   }
@@ -69,8 +76,8 @@ try {
   $result = @{ok=$true;id=$r.id;jobId=$r.jobId}
   if ($r.action -eq 'result') {
     $texts = @(Texts)
-    $i = [array]::IndexOf($texts,$start)
-    $j = [array]::IndexOf($texts,$end)
+    $i = [array]::IndexOf($texts,[string]$start)
+    $j = [array]::IndexOf($texts,[string]$end)
     if ($i -ge 0 -and $j -gt ($i+1)) {
       $result.text = $texts[($i+1)..($j-1)] -join [Environment]::NewLine
     } else { $result.pending = $true }
