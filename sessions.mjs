@@ -133,6 +133,11 @@ export function verified(key, id, envelope) {
 		(legacyDesktop || task.desktopOnly)
 	)
 		throw Error("chat 需要支持自动选择会话的工作端");
+	if (["status", "restart"].includes(task.action)) {
+		if (Math.abs(Date.now() - task.created) > 120000)
+			throw Error("主控请求已过期");
+		return { action: task.action, created: task.created };
+	}
 	if (task.action === "probe") return task;
 	if (task.action === "parallel")
 		return { ...task, limit: parseParallel(task.limit) };
@@ -168,7 +173,11 @@ export function makeTask(
 	stdin = () => readFileSync(0, "utf8"),
 ) {
 	const created = Date.now();
-	if (action === "probe") return { action, created };
+	if (["probe", "status", "restart"].includes(action)) {
+		if (action !== "probe" && (topic !== undefined || args.length))
+			throw Error("主控命令不接受额外参数");
+		return { action, created };
+	}
 	if (action === "parallel") {
 		if (args.length) throw Error("用法：home-agent parallel 数字或 unlimited");
 		return { action, created, limit: parseParallel(topic) };

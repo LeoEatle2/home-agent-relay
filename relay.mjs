@@ -19,7 +19,6 @@ import {
 	senderKey,
 	signed,
 } from "./sessions.mjs";
-import { worker } from "./worker.mjs";
 
 const [command, arg, ...rest] = process.argv.slice(2);
 const dir = resolve(process.env.RELAY_DIR || "private");
@@ -95,12 +94,17 @@ async function main() {
 				dir,
 				trustedSender,
 				process.argv.slice(2),
+				parallel,
 			);
 		}
+		const { worker } = await import("./worker.mjs");
 		const w = worker(config("home"), join(dir, "home.sqlite"), arg, {
 			auto,
 			events: !rest.includes("--once"),
 			managed,
+			completed: (id) => {
+				if (managed && process.connected) process.send({ type: "done", id });
+			},
 			write: rest.includes("--write"),
 			trustedSender,
 			parallel,
@@ -118,29 +122,27 @@ async function main() {
 			if (rest.includes("--once")) return await w.step();
 			const stop = new AbortController();
 			if (managed) {
-				const active = Promise.withResolvers();
+				if (process.env.HOME_AGENT_IPC !== "2")
+					throw Error("需要新版 Supervisor 启动器");
+				const drain = () => stop.abort();
+				const report = () => {
+					if (process.connected)
+						process.send({ type: "heartbeat", ...w.snapshot() });
+				};
+				process.once("disconnect", drain);
 				process.on("message", (msg) => {
-					if (msg === "activate") active.resolve();
-					if (msg === "drain") {
-						stop.abort();
-						active.resolve();
-					}
+					if (msg === "drain") drain();
+					if (!stop.signal.aborted && msg?.type === "jobs") w.offer(msg.ids);
+					if (!stop.signal.aborted && msg?.type === "limit") w.limit(msg.limit);
+					if (msg === "ping") report();
 				});
-				process.once("disconnect", () => {
-					stop.abort();
-					active.resolve();
-				});
+				const heartbeat = setInterval(report, 2000);
 				try {
-					await w.watch(stop.signal, {
-						ready: async () => {
-							process.send?.("ready");
-							await active.promise;
-						},
-						release: () => {
-							if (process.connected) process.send("check");
-						},
-					});
+					process.send({ type: "ready", ...w.snapshot() });
+					await w.watch(stop.signal);
 				} finally {
+					await w.drain();
+					clearInterval(heartbeat);
 					if (process.connected) process.disconnect();
 				}
 			} else await w.watch(stop.signal);
@@ -159,13 +161,24 @@ async function main() {
 			"new",
 			"follow",
 			"probe",
+			"status",
+			"restart",
 			"parallel",
 		].includes(command)
 	) {
 		const c = config("sender");
 		let id = arg;
 		if (
-			["run", "chat", "new", "follow", "probe", "parallel"].includes(command)
+			[
+				"run",
+				"chat",
+				"new",
+				"follow",
+				"probe",
+				"status",
+				"restart",
+				"parallel",
+			].includes(command)
 		) {
 			id = randomUUID();
 			const task =
@@ -179,7 +192,8 @@ async function main() {
 			);
 			console.error("消息 ID", id);
 			await api(c, `/jobs/${id}`, { request });
-			if (command !== "probe" && command !== "parallel") return console.log(id);
+			if (!["probe", "parallel", "status", "restart"].includes(command))
+				return console.log(id);
 		} else if (command === "send" || command === "ask") {
 			throw Error("旧版 send/ask 已停用，请使用签名 chat");
 		}
@@ -195,7 +209,7 @@ async function main() {
 		if (!reply.ok) process.exitCode = 2;
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | run [--agent AGENT] [TEXT] | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | status | restart | parallel N|unlimited | run [--agent AGENT] [TEXT] | chat TOPIC [--agent AGENT] [TEXT] | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
 		);
 	}
 }

@@ -1,4 +1,5 @@
 // A signed release is a fixed set of source files, never a shell command or URL.
+
 import { fork } from "node:child_process";
 import { createHash, sign, verify } from "node:crypto";
 import {
@@ -11,7 +12,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControl } from "./control.mjs";
 import { api, maxBody } from "./protocol.mjs";
 import { trust } from "./sessions.mjs";
 
@@ -27,6 +30,7 @@ export const modules = [
 	"desktop.ps1",
 	"updates.mjs",
 	"coordinator.mjs",
+	"control.mjs",
 ];
 const digest = (str) => createHash("sha256").update(str).digest("hex");
 const bytes = (body) => Buffer.from(`home-agent/windows-release/v1\n${body}`);
@@ -39,7 +43,7 @@ export function bundle(directory, revision, key, seq = Date.now()) {
 		seq,
 		revision,
 		expires: seq + lifetime,
-		target: "windows-worker-v1",
+		target: "windows-worker-v2",
 		sha256: digest(JSON.stringify(files)),
 		files,
 	});
@@ -73,7 +77,7 @@ export function validate(
 	const m = JSON.parse(body);
 	if (
 		m.seq !== seq ||
-		m.target !== "windows-worker-v1" ||
+		m.target !== "windows-worker-v2" ||
 		!/^[a-f0-9]{40}$/.test(m.revision) ||
 		m.expires !== seq + lifetime ||
 		(!installed && (seq > now + 300000 || now >= m.expires))
@@ -92,8 +96,8 @@ export function validate(
 const base = dirname(fileURLToPath(import.meta.url));
 // The original launcher remains the rescue copy. The selected bundle is verified
 // again and materialized into a fresh directory on each restart.
-export async function supervise(config, dir, publicKey, args) {
-	const store = join(dir, `updates-${publicKey}`);
+export async function supervise(config, dir, publicKey, args, initial) {
+	const store = join(dir, `supervisor-${publicKey}`);
 	mkdirSync(store, { recursive: true, mode: 0o700 });
 	const path = join(store, "state.json");
 	let state = existsSync(path)
@@ -120,45 +124,54 @@ export async function supervise(config, dir, publicKey, args) {
 		return { root, revision: m.revision, envelope };
 	}
 	let candidate,
+		child,
 		checking = false,
 		again = false,
 		retry,
-		child,
-		stopping = false;
+		stopping = false,
+		restart = false;
+	let current,
+		telemetry = {},
+		lastBeat,
+		health = "starting",
+		assigned = new Set();
+	function send(msg, proc = child) {
+		if (proc?.connected)
+			proc.send(msg, (err) => {
+				if (err && !stopping) console.error("Worker IPC", err.message);
+			});
+	}
+	function drain() {
+		if (!child) return;
+		health = "draining";
+		send("drain");
+	}
 	const shutdown = () => {
 		stopping = true;
-		if (child?.connected) child.send("drain");
+		drain();
 	};
 	process.once("SIGTERM", shutdown);
 	process.once("SIGINT", shutdown);
 	async function check() {
+		if (stopping || candidate) return;
 		if (checking) {
 			again = true;
 			return;
 		}
 		checking = true;
-		const owner = child;
 		try {
 			const offer = await api(config, "/release");
-			if (
-				!offer ||
-				offer.seq <= state.floor ||
-				owner !== child ||
-				stopping ||
-				candidate
-			)
-				return;
-			const prepared = prepare(offer);
+			if (!offer || offer.seq <= state.floor || stopping || candidate) return;
+			candidate = prepare(offer);
 			console.log(
 				"Verified release",
-				prepared.revision,
+				candidate.revision,
 				"waiting for active tasks",
 			);
-			candidate = prepared;
-			if (owner.connected) owner.send("drain");
-		} catch (err) {
-			console.error("Update check failed", err.message);
-			if (!stopping && owner === child && !candidate) {
+			if (health === "ready") drain();
+		} catch (e) {
+			console.error("Update check failed", e.message);
+			if (!stopping) {
 				clearTimeout(retry);
 				retry = setTimeout(check, 60000).unref();
 			}
@@ -166,14 +179,49 @@ export async function supervise(config, dir, publicKey, args) {
 			checking = false;
 			if (again) {
 				again = false;
-				if (!candidate && !stopping) void check();
+				void check();
 			}
 		}
 	}
+	const control = startControl(config, store, publicKey, {
+		initial,
+		check,
+		shutdown,
+		snapshot: () => ({
+			...telemetry,
+			health:
+				lastBeat && Date.now() - lastBeat > 8000 ? "unresponsive" : health,
+			age: lastBeat ? Date.now() - lastBeat : null,
+			pid: child?.pid,
+			build: current?.revision ?? "none",
+			candidate: candidate?.revision,
+			failed: state.failed,
+		}),
+		restart: () => {
+			if (child) {
+				restart = true;
+				if (health === "ready") drain();
+			}
+		},
+		limit: (value) => {
+			if (health === "ready") send({ type: "limit", limit: value });
+		},
+		offer: (ids) => {
+			const pending = new Set(ids);
+			for (const id of assigned) if (!pending.has(id)) assigned.delete(id);
+			if (health !== "ready" || stopping || restart || candidate) return;
+			for (const id of ids) assigned.add(id);
+			if (ids.length) send({ type: "jobs", ids });
+		},
+	});
 	function launch(build, trial) {
 		return new Promise((resolve) => {
-			let ready = false;
-			child = fork(join(build.root, "relay.mjs"), args, {
+			current = build;
+			lastBeat = undefined;
+			telemetry = {};
+			health = "starting";
+			assigned = new Set();
+			const proc = fork(join(build.root, "relay.mjs"), args, {
 				cwd: build.root,
 				execArgv: [],
 				env: {
@@ -181,68 +229,118 @@ export async function supervise(config, dir, publicKey, args) {
 					RELAY_DIR: dir,
 					HOME_AGENT_BUILD: build.revision,
 					HOME_AGENT_MANAGED: "1",
+					HOME_AGENT_IPC: "2",
 				},
 				stdio: ["inherit", "inherit", "inherit", "ipc"],
 			});
-			const proc = child;
-			// Before activation the candidate cannot claim a task. Never time out a running Agent.
+			child = proc;
+			let ready = false;
 			const deadline = setTimeout(() => {
-				if (trial && !ready) proc.kill();
+				if (!ready) proc.kill("SIGKILL");
 			}, 45000);
-			proc.on("error", (e) => console.error("Worker error", e.message));
-			proc.on("message", (msg) => {
-				if (msg === "ready" && !ready && !stopping) {
-					clearTimeout(deadline);
-					if (trial) {
-						try {
-							save({
-								current: build.envelope,
-								previous: state.current,
-								floor: build.envelope.seq,
-							});
-						} catch (e) {
-							console.error("Cannot commit release", e.message);
-							proc.kill();
-							return;
-						}
+			const watchdog = setInterval(() => {
+				if (!ready || Date.now() - lastBeat < 15000) return;
+				// Only terminate our own stalled process when no task could be executing.
+				if (
+					assigned.size === 0 &&
+					telemetry.running === 0 &&
+					telemetry.active === 0
+				) {
+					console.error("Unresponsive idle worker; restarting");
+					restart = true;
+					proc.kill("SIGKILL");
+				}
+			}, 2000);
+			proc.on("error", (err) => console.error("Worker error", err.message));
+			proc.on("message", (message) => {
+				if (proc !== child || !message || typeof message !== "object") return;
+				if (message.type === "done") {
+					assigned.delete(message.id);
+					return;
+				}
+				if (!["ready", "heartbeat"].includes(message.type)) return;
+				lastBeat = Date.now();
+				telemetry = message;
+				if (message.type !== "ready" || ready || stopping) return;
+				clearTimeout(deadline);
+				if (trial) {
+					try {
+						save({
+							current: build.envelope,
+							previous: state.current,
+							floor: build.envelope.seq,
+						});
+					} catch (err) {
+						console.error("Cannot commit release", err.message);
+						proc.kill();
+						return;
 					}
-					ready = true;
-					proc.send("activate");
-					console.log("Active worker", build.revision);
+				}
+				ready = true;
+				health = "ready";
+				console.log("Active worker", build.revision);
+				const value = control.limit();
+				if (value) send({ type: "limit", limit: value });
+				if (candidate || restart) drain();
+				else {
+					control.refresh();
 					void check();
-				} else if (msg === "check" && ready && !stopping && !candidate)
-					void check();
+				}
+			});
+			proc.once("exit", () => {
+				clearInterval(watchdog);
+				clearTimeout(deadline);
 			});
 			proc.once("close", (code) => {
+				clearInterval(watchdog);
 				clearTimeout(deadline);
-				clearTimeout(retry);
+				health = "offline";
+				child = undefined;
+				lastBeat = undefined;
 				resolve({ ready, code });
 			});
 		});
 	}
-	let build = prepare(state.current, true),
-		trial = false;
-	while (!stopping) {
-		const { ready, code } = await launch(build, trial);
-		if (build.root !== base)
-			rmSync(build.root, { recursive: true, force: true, maxRetries: 3 });
-		if (stopping) return;
-		if (!ready && trial) {
-			console.error(
-				"Candidate failed before activation, reverting",
-				build.revision,
-			);
-			save({ ...state, floor: build.envelope.seq, failed: build.revision });
-			build = prepare(state.current, true);
+	let failures = 0;
+	try {
+		let build = prepare(state.current, true),
 			trial = false;
-			continue;
+		while (!stopping) {
+			const { ready, code } = await launch(build, trial);
+			if (build.root !== base) {
+				try {
+					rmSync(build.root, { recursive: true, force: true, maxRetries: 3 });
+				} catch {
+					console.error("Could not remove old staging directory");
+				}
+			}
+			if (stopping) return;
+			if (!ready && trial) {
+				console.error(
+					"Candidate failed before activation, reverting",
+					build.revision,
+				);
+				save({ ...state, floor: build.envelope.seq, failed: build.revision });
+				build = prepare(state.current, true);
+				trial = false;
+				restart = false;
+				continue;
+			}
+			if (!candidate && !restart) {
+				failures = ready ? 1 : Math.min(5, failures + 1);
+				console.error("Worker exited", code, "supervisor remains online");
+				await pause(1000 * 2 ** failures);
+			} else failures = 0;
+			restart = false;
+			trial = Boolean(candidate);
+			build = candidate ?? prepare(state.current, true);
+			candidate = undefined;
 		}
-		if (!candidate || !ready || code !== 0)
-			throw Error(
-				"Worker exited unexpectedly. Check the visible worker terminal.",
-			);
-		build = candidate;
-		candidate = undefined;
-		trial = true;
+	} finally {
+		stopping = true;
+		clearTimeout(retry);
+		await control.close();
+		process.off("SIGTERM", shutdown);
+		process.off("SIGINT", shutdown);
 	}
 }

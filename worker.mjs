@@ -62,6 +62,7 @@ export function worker(config, file, directory, options = {}) {
 	const wake = bell();
 	const hints = new Map();
 	let parallelApi = false;
+	let offers = [];
 	const sandbox = options.write ? "workspace-write" : "read-only";
 	if (options.write && options.auto) throw Error("写入模式必须在本机逐条确认");
 	const lock = new DatabaseSync(`${file}.lock.sqlite`);
@@ -152,6 +153,12 @@ export function worker(config, file, directory, options = {}) {
 		const decoded = decode(job);
 		if (decoded.ok === false) return decoded;
 		const { task, controlled } = decoded;
+		if (
+			controlled &&
+			(["status", "restart"].includes(task.action) ||
+				(options.managed && ["parallel", "probe"].includes(task.action)))
+		)
+			return { ok: false, text: "此命令需要独立 Supervisor" };
 		if (controlled && task.action === "parallel") {
 			if (!parallelApi)
 				return { ok: false, text: "服务端或单次工作端不支持并行调度" };
@@ -375,7 +382,7 @@ export function worker(config, file, directory, options = {}) {
 		if (!trusted) return step();
 		let ids;
 		try {
-			ids = await api(config, "/pending");
+			ids = options.managed ? offers : await api(config, "/pending");
 		} catch (err) {
 			if (err.status !== 404 || running.size) throw err;
 			parallelApi = false;
@@ -397,7 +404,7 @@ export function worker(config, file, directory, options = {}) {
 			const hint = hints.get(id);
 			if (hint && (busy.has(hint) || slots === 0)) continue;
 			const job = await api(config, `/pending/${id}`);
-			if (!job) continue;
+			if (!job || signal?.aborted) continue;
 			if (job.id !== id) throw Error("待办 ID 不匹配");
 			const { task, controlled } = decode(job);
 			if (
@@ -418,6 +425,12 @@ export function worker(config, file, directory, options = {}) {
 			slots--;
 			started = true;
 			const promise = handle(job)
+				.then(() => {
+					if (options.managed) {
+						offers = offers.filter((x) => x !== id);
+						options.completed?.(id);
+					}
+				})
 				.catch((err) => {
 					console.error("任务回执异常", id, printable(err.message));
 					return pause(5000);
@@ -430,28 +443,23 @@ export function worker(config, file, directory, options = {}) {
 		}
 		return started;
 	}
-	async function watch(signal, { ready, release } = {}) {
+	async function watch(signal) {
 		const controller = new AbortController();
 		const stopped = AbortSignal.any([controller.signal, signal]);
 		stopped.addEventListener("abort", wake.ring, { once: true });
-		let failure,
-			initialized = false;
-		const stream = subscribe(config, "/events", stopped, (event) => {
-			if (event === "release" || event === "ready") release?.();
-			if (event !== "release") wake.ring();
-		}).catch((error) => {
-			failure = error;
-			wake.ring();
-		});
+		let failure;
+		// Managed workers have no SSE connection and never list the cloud queue.
+		const stream = options.managed
+			? Promise.resolve()
+			: subscribe(config, "/events", stopped, wake.ring).catch((error) => {
+					failure = error;
+					wake.ring();
+				});
 		try {
 			while (!stopped.aborted) {
 				await wake.wait();
 				if (stopped.aborted) break;
 				if (failure) throw failure;
-				if (!initialized) {
-					if (ready) await ready();
-					initialized = true;
-				}
 				if (stopped.aborted) break;
 				try {
 					const started = await poll(stopped);
@@ -469,6 +477,19 @@ export function worker(config, file, directory, options = {}) {
 	}
 	return {
 		watch,
+		offer(ids) {
+			if (!options.managed || !Array.isArray(ids) || !ids.every(validId))
+				throw Error("无效任务通知");
+			offers = ids;
+			wake.ring();
+		},
+		limit(value) {
+			setLimit(parseParallel(value));
+			wake.ring();
+		},
+		snapshot() {
+			return { parallel, running: running.size, active, ...desktopActivity() };
+		},
 		step,
 		poll,
 		drain: () => Promise.all([...running.values()].map((r) => r.promise)),

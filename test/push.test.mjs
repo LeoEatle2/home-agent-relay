@@ -294,3 +294,82 @@ test(
 		assert.equal(seen.length, 3);
 	},
 );
+
+test(
+	"supervisor owns one stream across restart, hung child and update",
+	{ timeout: 90000 },
+	async (t) => {
+		const f = await fixture(t);
+		let subscriptions = 0;
+		f.server.on("request", (req) => {
+			if (req.url === "/events") subscriptions++;
+		});
+		const child = spawn(
+			process.execPath,
+			[resolve("relay.mjs"), "worker", f.dir, "--trust-full", f.pub],
+			{
+				env: {
+					...process.env,
+					HOME_AGENT_UPDATES: "1",
+					RELAY_DIR: f.conf,
+					HOME_AGENT_SHOW: "off",
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+		let log = "";
+		for (const stream of [child.stdout, child.stderr])
+			stream.on("data", (d) => {
+				log += d;
+			});
+		f.cleanup.push(async () => {
+			if (child.exitCode === null) {
+				const exited = once(child, "close");
+				child.kill();
+				await exited;
+			}
+			if (t.passed === false) console.log(log);
+		});
+		const command = async (action, topic) =>
+			(await f.result(await f.submit(action, topic, []))).text;
+		await until(() => log.includes("Active worker bootstrap"));
+		const first = await command("status");
+		assert.match(
+			first,
+			new RegExp(`supervisor=${child.pid}; events=sse; owner=supervisor`),
+		);
+		assert.match(first, /worker=ready/);
+		await command("parallel", "2");
+		assert.match(await command("restart"), /restart requested/);
+		await until(() => log.split("Active worker bootstrap").length === 3);
+		const second = await command("status");
+		assert.notEqual(second.match(/pid=(\d+)/)[1], first.match(/pid=(\d+)/)[1]);
+		assert.match(second, /parallel=2/);
+		for (const name of modules) copyFileSync(name, join(f.dir, name));
+		writeFileSync(
+			join(f.dir, "relay.mjs"),
+			`
+ process.send({type:"ready",running:0,active:0},()=>{
+   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,24000)
+ });
+ process.on("message",()=>{})
+ `,
+		);
+		const frozen = "d".repeat(40),
+			next = "e".repeat(40);
+		await api(f.s, "/release", bundle(f.dir, frozen, f.key));
+		await until(() => log.includes(`Active worker ${frozen}`));
+		await sleep(8400);
+		const status = await command("status");
+		assert.match(status, /worker=unresponsive/);
+		assert.ok(status.includes(frozen));
+		await api(f.s, "/release", bundle(".", next, f.key));
+		await until(() => log.includes(`Verified release ${next}`));
+		assert.ok((await command("status")).includes(`pendingBuild=${next}`));
+		await until(() => log.includes(`Active worker ${next}`), 30000);
+		const healthy = await command("status");
+		assert.match(healthy, /worker=ready/);
+		assert.ok(healthy.includes(next));
+		assert.equal(subscriptions, 1);
+	},
+);
