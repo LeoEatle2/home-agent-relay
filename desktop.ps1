@@ -37,29 +37,45 @@ try {
   function Buttons($regex) {
     Controls $T::Button | Where-Object { $_.Current.Name -match $regex -and $_.Current.IsEnabled }
   }
-  function ClickOne($regex) {
-    $buttons = @(Buttons $regex)
-    if ($buttons.Count -ne 1) { Fail 'Button unavailable or ambiguous' }
+  function NewConversation {
+    $buttons = @(Buttons '^(New chat|New conversation|New session|New task|新建任务|新聊天|新建对话|新对话|开启新对话|新建会话)(\s*[(（].*[)）])?$' | Where-Object {
+      $_.GetCurrentPropertyValue($A::IsInvokePatternAvailableProperty)
+    })
+    # Kimi can expose two identically labelled New Task controls.
+    # Invoke once, then require an independent destination before writing.
+    $duplicate = $r.agent -eq 'kimi' -and $buttons.Count -eq 2 -and
+      $buttons[0].Current.Name -match '^(新建任务|New task)$' -and
+      $buttons[0].Current.Name -ceq $buttons[1].Current.Name
+    if ($buttons.Count -ne 1 -and -not $duplicate) { Fail 'New conversation control unavailable or ambiguous' }
     $buttons[0].GetCurrentPattern($invoke).Invoke()
   }
   function Writable($control) {
     $pattern = $null
     return ($control.TryGetCurrentPattern($value,[ref]$pattern) -and -not $pattern.Current.IsReadOnly)
   }
-  function Editor {
+  function Composers {
     $all = @(Controls $T::Edit) + @(Controls $T::Document)
-    $edits = @($all | Where-Object {
+    $all | Where-Object {
       $_.Current.IsEnabled -and -not $_.Current.IsPassword -and
       $_.Current.Name -notmatch 'Search|Find|搜索|查找' -and (Writable $_)
-    })
-    if ($edits.Count -ne 1) {
-      $n = $all.Count
-      $m = $edits.Count
-      $k = @($window.FindAll($scope,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.ControlType.ProgrammaticName }) -join ','
-      if ($r.fixturePid) { Fail "Expected a single accessible composer ($m of $n): $k" }
-      Fail "Expected a single accessible composer ($m of $n)"
     }
-    return $edits[0].GetCurrentPattern($value)
+  }
+  function ComposerId($element) {
+    $id = $element.GetRuntimeId() -join ':'
+    if (-not $id) { Fail 'Cannot identify composer' }
+    return $id
+  }
+  function SingleComposer {
+    $edits = @(Composers)
+    if ($edits.Count -ne 1) { Fail 'Expected a single accessible composer' }
+    return $edits[0]
+  }
+  function Editor {
+    $edit = SingleComposer
+    $current = ComposerId $edit
+    if ($previous -contains $current) { Fail 'New conversation did not replace the previous composer' }
+    if ($target -and $target -ne $current) { Fail 'Target composer changed' }
+    return $edit.GetCurrentPattern($value)
   }
   function Texts { @(Controls $T::Text | ForEach-Object { $_.Current.Name -split "\r?\n" }) }
   function IsBusy {
@@ -134,14 +150,10 @@ public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPt
     Reply $result
   }
   if ($r.action -notin 'new','follow') { Fail 'Unknown desktop action' }
-  Idle
+  $previous = @()
+  $target = $null
   function CleanValue([string]$text) {
     return ($text -replace '\r\n?',"`n" -replace '^[\s\u200B\uFEFF]+|[\s\u200B\uFEFF]+$','')
-  }
-  if (CleanValue (Editor).Current.Value) { Fail 'Existing draft left intact' }
-  if ($r.action -eq 'follow' -and $r.agent -eq 'codex' -and $r.nativeId -and -not ((Texts) -match ([regex]::Escape($tag)))) {
-    Start-Process -FilePath ("codex://threads/" + $r.nativeId)
-    Start-Sleep -Milliseconds 1700
   }
   if ($r.action -eq 'new') {
     if ($r.agent -eq 'codex') {
@@ -149,11 +161,21 @@ public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPt
       $link = 'codex://threads/new?prompt=' + $tag
       Start-Process -FilePath $link
     } else {
-      ClickOne '^(New chat|New conversation|New session|New task|新建任务|新聊天|新建对话|新对话|开启新对话|新建会话)(\s.*)?$'
+      # Observe identities only. Never write to, clear or stop the old conversation.
+      $previous = @(Composers | ForEach-Object { ComposerId $_ })
+      NewConversation
     }
     Start-Sleep -Milliseconds 1700
+  } else {
+    Idle
+    if (CleanValue (Editor).Current.Value) { Fail 'Existing draft left intact' }
+    if ($r.agent -eq 'codex' -and $r.nativeId -and -not ((Texts) -match ([regex]::Escape($tag)))) {
+      Start-Process -FilePath ("codex://threads/" + $r.nativeId)
+      Start-Sleep -Milliseconds 1700
+    }
   }
   Idle
+  $target = ComposerId (SingleComposer)
   $editor = Editor
   $expected = if ($r.action -eq 'new' -and $r.agent -eq 'codex') { $tag } else { '' }
   if ((CleanValue $editor.Current.Value) -cne $expected) { Fail 'Cannot confirm the new composer' }
