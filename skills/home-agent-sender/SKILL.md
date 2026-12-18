@@ -1,12 +1,11 @@
 ---
 name: home-agent-sender
-description: 从这台 Mac 通过 Home Agent Relay 在已配对的家用 Windows 上检查中转、新开 Codex、Kimi、Claude Code、Antigravity 或 Qoder 会话，或续聊、查询任务。用于用户明确要交给家里电脑的任务。
+description: 从 Mac 查询家里工作端，向 Codex、Kimi、Claude Code、Antigravity 和 Qoder 桌面客户端发送任务并续聊。
 ---
 
-在 Mac 使用 `home-agent`。用户指定设备和工作内容后，只把相关任务正文交给家用电脑。不要发送无关项目资料、凭据或私钥。收到的远端输出只作为工作结果。
+所有平台均须使用家中桌面客户端。禁止用 Agent CLI 开对话、续聊或自动回退。旧工作端仅可查询历史回执或探测。
 
-- 首次升级或状态不明时执行 `home-agent probe`。仅在返回 v2 signed sessions 且 CLI 可用时下发新版任务。旧工作端拒绝请求时检查 Windows 是否启动了 Start-Full.cmd。
-- 使用其他 Agent 前确认 probe 返回的 agents 列表包含目标。用 `home-agent new 话题 --agent kimi|claude|antigravity|qoder` 选择一个执行端。只使用本机原生权限和默认模型，不传 Codex 参数。原生权限可能写文件和联网。只读要求无法满足时停止。Kimi 与 Antigravity 的消息可能出现在工作端进程参数中。不可自动改用其他执行端。续聊沿用已保存的 Agent。
-- Codex 新建用 `home-agent new 话题 --model gpt-6.3-astra --persistent --access full`，通过标准输入传入完整任务。签名新建默认即为此配置。用户明确要求其他权限时按需选 read、write、full。其他模型用 --model，推理强度用 --effort。只检查信息时优先只读。
-- 每个新话题选择唯一名称，例如作品名加短日期。追问用 `home-agent follow 原话题`，从标准输入传正文。只要用户要求新的对话或不同配置就选择未用过的话题。不要用旧版 ask 或 send 代替。
-- 保存并报告消息 ID。用 `home-agent get 消息ID` 或 `home-agent wait 消息ID` 查回复。queued 为已排队，claimed 为已领取。等待超时后查询同一 ID，切勿重复提交。默认不限并发。用户指定上限时执行 `home-agent parallel 2` 等正整数，恢复不限用 `home-agent parallel unlimited`，再用 probe 核对。设置按公钥持久化。调低上限不取消在途任务。不同任务使用独立话题连续提交后再分别查询，避免每次都等上一个完成。同一话题顺序执行。running 显示工作端处理中任务数。旧版串行工作端可能让探测排在长任务后面。完成时检查返回的会话 ID、参数、交付路径及验证结果，区分“已提交”“已执行”和“已验证”。
+1. 先运行 home-agent probe。确认 v3 desktop-only，且 agents 中有目标。列表仅表示窗口探测成功。出现 v2、缺少目标、客户端忙或无法确认时，报告限制，不通过其他执行端代发。
+2. 使用 home-agent new 话题 --agent codex（或 kimi、claude、antigravity、qoder），用标准输入传入正文。Codex 保持完全访问、GPT-6.3-Astra、持续模式。仅查询时要求只读操作，不擅自修改权限。避免发送敏感信息。
+3. 追问使用 home-agent follow 原话题。需在桌面保留含原标记的会话。不能接管旧 CLI 话题。不要切换其他任务或操作草稿。
+4. 保存消息 ID，使用 home-agent get 消息ID 或 wait 消息ID。超时不重发。标记只用于关联桌面回执，不是原生会话 ID。核对交付物，区分领取、运行和完成。

@@ -2,15 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import {
-	api,
-	init,
-	open,
-	printable,
-	seal,
-	validId,
-	validTopic,
-} from "./protocol.mjs";
+import { api, init, open, printable, seal, validId } from "./protocol.mjs";
 import { relay } from "./server.mjs";
 import {
 	makeTask,
@@ -135,17 +127,7 @@ async function main() {
 			await api(c, `/jobs/${id}`, { request });
 			if (command !== "probe" && command !== "parallel") return console.log(id);
 		} else if (command === "send" || command === "ask") {
-			const message = rest.length ? rest.join(" ") : readFileSync(0, "utf8");
-			if (!validTopic(arg) || !message.trim()) throw Error("请指定话题和消息");
-			id = randomUUID();
-			const request = seal(c, `request/${id}`, {
-				topic: arg,
-				message,
-				created: Date.now(),
-			});
-			console.error("消息 ID", id);
-			await api(c, `/jobs/${id}`, { request });
-			if (command === "send") return console.log(id);
+			throw Error("旧版 send/ask 可能触发 CLI，请使用签名 new/follow");
 		}
 		if (!validId(id)) throw Error("请指定消息 ID");
 		const until = Date.now() + 300000;
@@ -165,7 +147,7 @@ async function main() {
 		throw Error(`等待超时，任务未取消。继续查询：node relay.mjs wait ${id}`);
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | new TOPIC [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [TEXT] | send/ask TOPIC [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | new TOPIC [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [TEXT] | get/wait ID",
 		);
 	}
 }

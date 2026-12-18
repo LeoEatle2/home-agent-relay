@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uses your signed-in Codex CLI with a temporary read-only test workspace.
+# Uses a dedicated idle Codex Desktop window on Windows.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -18,7 +18,7 @@ consume() {
   node relay.mjs get "$1"
 }
 word="river-$(date +%s)"
-id=$(node relay.mjs new vj --model gpt-6.3-astra --persistent --access read "No tools. Remember this token $word and reply only OK.")
+id=$(node relay.mjs new vj --model gpt-6.3-astra --persistent --access full "No tools. Remember this token $word and reply only OK.")
 consume "$id"
 id=$(node relay.mjs follow vj "No tools. Reply only with the token from my last message.")
 result=$(consume "$id")

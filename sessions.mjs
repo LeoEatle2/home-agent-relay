@@ -90,30 +90,37 @@ export function trust(id) {
 }
 
 // Keep the prompt inside the signed body. V1 workers reject envelopes without a message.
-const bytes = (id, body) => Buffer.from(`home-codex/session/v2/${id}/${body}`);
+// A v2 worker ignores unknown profile fields. Bind the transport to the
+// signature version so a rollback can never send desktop prompts to exec.
+const version = (action) => (["new", "follow"].includes(action) ? 3 : 2);
+const bytes = (v, id, body) =>
+	Buffer.from(`home-codex/session/v${v}/${id}/${body}`);
 export function signed(key, id, task) {
+	const v = version(task.action);
 	const body = JSON.stringify(task);
 	return {
-		v: 2,
+		v,
 		body,
-		signature: sign(null, bytes(id, body), key).toString("base64url"),
+		signature: sign(null, bytes(v, id, body), key).toString("base64url"),
 	};
 }
 export function verified(key, id, envelope) {
 	if (
 		!key ||
-		envelope?.v !== 2 ||
+		![2, 3].includes(envelope?.v) ||
 		typeof envelope.body !== "string" ||
 		typeof envelope.signature !== "string" ||
 		!verify(
 			null,
-			bytes(id, envelope.body),
+			bytes(envelope.v, id, envelope.body),
 			key,
 			Buffer.from(envelope.signature, "base64url"),
 		)
 	)
 		throw Error("未启用签名任务或签名无效");
 	const task = JSON.parse(envelope.body);
+	if (version(task.action) !== envelope.v)
+		throw Error("请升级发送端后使用客户端会话");
 	if (
 		!Number.isSafeInteger(task.created) ||
 		Math.abs(Date.now() - task.created) > 86400000

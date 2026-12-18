@@ -1,10 +1,8 @@
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { mkdirSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
-import { AgentFailure, adapters, agentBin, runAgent } from "./agents.mjs";
+import { AgentFailure, desktopAgents, runDesktop } from "./desktop.mjs";
 import {
 	api,
 	hash,
@@ -22,131 +20,6 @@ import {
 	trust,
 	verified,
 } from "./sessions.mjs";
-
-function codexCommand() {
-	if (process.env.CODEX_BIN) {
-		const path = resolve(process.env.CODEX_BIN);
-		if (/\.m?js$/i.test(path)) return [process.execPath, path];
-		if (/\.(cmd|bat|ps1)$/i.test(path))
-			throw Error("请设置 CODEX_BIN 指向 codex.exe 或 codex.js");
-		return [path];
-	}
-	if (process.platform !== "win32") return ["codex"];
-	const files = execFileSync(
-		join(process.env.SystemRoot, "System32", "where.exe"),
-		["codex"],
-		{ encoding: "utf8" },
-	)
-		.trim()
-		.split(/\r?\n/);
-	for (const file of files) {
-		if (/\.exe$/i.test(file)) return [file];
-		const js = join(
-			dirname(file),
-			"node_modules",
-			"@openai",
-			"codex",
-			"bin",
-			"codex.js",
-		);
-		if (existsSync(js)) return [process.execPath, js];
-	}
-	throw Error("未找到 codex.exe，请指定 CODEX_BIN");
-}
-
-export function cliVersion() {
-	const [bin, ...args] = codexCommand();
-	const output = execFileSync(bin, [...args, "--version"], {
-		timeout: 10000,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	return output.match(/codex-cli [\w.-]+/)?.[0] || "unknown";
-}
-
-export async function runCodex({
-	cwd,
-	sandbox,
-	message,
-	thread,
-	remember,
-	profile,
-}) {
-	const [bin, ...args] = codexCommand();
-	args.push(
-		"exec",
-		"--ignore-user-config",
-		"--skip-git-repo-check",
-		"--sandbox",
-		sandbox,
-		"--json",
-	);
-	if (profile) {
-		args.push("--model", profile.model);
-		if (profile.effort !== "default")
-			args.push("-c", `model_reasoning_effort="${profile.effort}"`);
-	}
-	if (thread) args.push("resume", thread);
-	args.push("-");
-	const child = spawn(bin, args, {
-		cwd,
-		shell: false,
-		windowsHide: true,
-		stdio: ["pipe", "pipe", "pipe"],
-		timeout: profile?.effort === "persistent" ? 0 : 3600000,
-	});
-	const done = new Promise((resolve) => {
-		child.once("error", () => resolve(-1));
-		child.once("close", (code) => resolve(code));
-	});
-	child.stdin.on("error", () => {});
-	child.stdin.end(message);
-	let failure = "";
-	child.stderr.setEncoding("utf8");
-	child.stderr.on("data", (chunk) => {
-		failure = (failure + chunk).slice(-2048);
-	});
-	let reply,
-		complete = false,
-		started = false;
-	try {
-		for await (const line of createInterface({ input: child.stdout })) {
-			if (!line.trim()) continue;
-			const event = JSON.parse(line);
-			if (event.type === "turn.failed")
-				failure = String(event.error?.message || "");
-			if (event.type === "thread.started") {
-				if (!validId(event.thread_id) || (thread && thread !== event.thread_id))
-					throw Error("会话 ID 异常");
-				remember(event.thread_id);
-				started = true;
-			}
-			if (
-				event.type === "item.completed" &&
-				event.item?.type === "agent_message"
-			)
-				reply = event.item.text;
-			if (event.type === "turn.completed") complete = true;
-		}
-	} catch (err) {
-		child.kill();
-		throw err;
-	}
-	if ((await done) !== 0 || !started || !complete || !reply) {
-		const reason =
-			/model.*(not supported|unsupported|not found|does not exist)|reasoning.effort|invalid variant/i.test(
-				failure,
-			)
-				? "CLI 或账号不支持指定模型或推理强度，请检查版本和模型列表"
-				: /not logged in|login required|unauthorized/i.test(failure)
-					? "请检查 Windows 上的 Codex 登录状态"
-					: "Codex 未完成，请检查 Windows 上的 CLI、登录和本地会话";
-		throw new CodexFailure(reason);
-	}
-	return reply;
-}
-
-class CodexFailure extends Error {}
 
 async function approve(topic, message, sandbox) {
 	if (!process.stdin.isTTY) return false;
@@ -254,17 +127,10 @@ export function worker(config, file, directory, options = {}) {
 			};
 		}
 		if (controlled && task.action === "probe") {
-			let cli;
-			try {
-				cli = cliVersion();
-			} catch {
-				cli = "无法启动 Codex CLI";
-			}
-			const agents = [...adapters.keys()].filter(agentBin);
-			if (cli !== "无法启动 Codex CLI") agents.unshift("codex");
+			const agents = await desktopAgents();
 			return {
 				ok: true,
-				text: `v2 signed sessions; ${cli}; read,write,full; persistent; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${agents.join(",")}`,
+				text: `v3 desktop-only; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${agents.join(",") || "none"}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
@@ -296,12 +162,15 @@ export function worker(config, file, directory, options = {}) {
 				if (!old?.session)
 					return { ok: false, text: "找不到已签名的会话，请使用 new" };
 				const saved = JSON.parse(old.session);
+				if (saved.transport !== "desktop")
+					return { ok: false, text: "旧版话题未绑定客户端，不能通过 CLI 续聊" };
 				if (
 					saved.owner !== options.trustedSender ||
 					dirname(old.cwd) !== cwd ||
 					realpathSync(old.cwd) !== old.cwd
 				)
 					return { ok: false, text: "签名方或工作目录不匹配" };
+
 				profile = settings(saved.profile);
 				workdir = old.cwd;
 			}
@@ -332,17 +201,32 @@ export function worker(config, file, directory, options = {}) {
 					workdir,
 					permission,
 					profile
-						? JSON.stringify({ owner: options.trustedSender, profile })
+						? JSON.stringify({
+								owner: options.trustedSender,
+								transport: "desktop",
+								profile,
+							})
 						: null,
 				);
 			thread = id;
 		};
 		const metadata = () =>
-			profile ? { session: { topic, thread, cwd: workdir, ...profile } } : {};
+			profile
+				? {
+						session: {
+							topic,
+							thread,
+							cwd: workdir,
+							transport: "desktop",
+							...profile,
+						},
+					}
+				: {};
 		let text;
 		try {
-			const run = profile?.agent ? runAgent : runCodex;
-			text = await (options.run ?? run)({
+			text = await (options.run ?? runDesktop)({
+				topic,
+				jobId: job.id,
 				cwd: workdir,
 				sandbox: permission,
 				thread,
@@ -351,7 +235,7 @@ export function worker(config, file, directory, options = {}) {
 				profile,
 			});
 		} catch (err) {
-			if (err instanceof CodexFailure || err instanceof AgentFailure)
+			if (err instanceof AgentFailure)
 				return { ok: false, ...metadata(), text: err.message };
 			throw err;
 		}

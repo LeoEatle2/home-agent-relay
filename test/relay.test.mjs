@@ -263,57 +263,112 @@ test("bound signatures, model argument validation and explicit access", () => {
 	assert.throws(() => settings({ access: "unknown" }));
 });
 
-test("actual child process receives full access flags on both turns; prompt stays on stdin", async (t) => {
-	const { dir, s, start, result } = await fixture(t);
-	const old = process.env.CODEX_BIN;
-	process.env.CODEX_BIN = join(dir, "fake.mjs");
-	t.after(() => {
-		if (old) process.env.CODEX_BIN = old;
-		else delete process.env.CODEX_BIN;
-	});
-	const thread = randomUUID();
-	writeFileSync(
-		process.env.CODEX_BIN,
-		`
- import {readFileSync} from 'node:fs'
- const emit=v=>console.log(JSON.stringify(v))
- emit({type:"thread.started",thread_id:"${thread}"})
- emit({type:"item.completed",item:{type:"agent_message",text:JSON.stringify([process.argv.slice(2),readFileSync(0,'utf8')])}})
- emit({type:"turn.completed"})
- `,
-	);
-	const key = generateKeyPairSync("ed25519").privateKey;
+import { AgentFailure, runDesktop } from "../desktop.mjs";
+
+test("desktop v3 cannot be downgraded to an exec envelope", () => {
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 	for (const action of ["new", "follow"]) {
 		const id = randomUUID();
-		const message = "hello $(echo ignored)";
-		const request = seal(
+		const env = signed(privateKey, id, makeTask(action, "demo", ["test"]));
+		assert.equal(env.v, 3);
+		assert.throws(() => verified(publicKey, id, { ...env, v: 2 }));
+		assert.equal(verified(publicKey, id, env).action, action);
+	}
+});
+
+test("desktop clients bind new and follow to one topic, reject mismatches and never invoke a CLI", async (t) => {
+	const { s, start, result } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	for (const agent of ["kimi", "claude", "antigravity", "qoder", "codex"]) {
+		const seen = [];
+		const driver = async (req) => {
+			seen.push(req);
+			assert.equal(req.agent, agent);
+			const { id, jobId } = req;
+			return { id, jobId, submitted: true, text: "OK" };
+		};
+		const submit = async (action) => {
+			const jobId = randomUUID();
+			const task = makeTask(
+				action,
+				agent,
+				action === "new" ? ["--agent", agent, "Test"] : ["again"],
+			);
+			await api(s, `/jobs/${jobId}`, {
+				request: seal(s, `request/${jobId}`, signed(key, jobId, task)),
+			});
+			await start({
+				trustedSender: publicId(key),
+				run: (opts) => runDesktop(opts, driver),
+			}).step();
+			return result(jobId);
+		};
+		const first = await submit("new");
+		assert.equal(first.text, "OK");
+		assert.equal(first.session.transport, "desktop");
+		const next = await submit("follow");
+		assert.deepEqual(first.session, next.session);
+		assert.deepEqual(
+			seen.map((r) => r.action),
+			["new", "result", "follow", "result"],
+		);
+		assert.equal(seen[0].id, seen[2].id);
+		assert.equal(seen[2].message, "again");
+		assert.equal(seen[1].message, undefined);
+	}
+	const opts = {
+		profile: settings(),
+		jobId: randomUUID(),
+		message: "test",
+		remember: () => assert.fail("wrong thread"),
+	};
+	await assert.rejects(
+		runDesktop(opts, async (req) => ({
+			...req,
+			id: randomUUID(),
+			submitted: true,
+		})),
+		AgentFailure,
+	);
+	await assert.rejects(
+		runDesktop({ ...opts, profile: settings({ access: "read" }) }, async () =>
+			assert.fail(),
+		),
+		AgentFailure,
+	);
+});
+
+test("a CLI-era topic is never resumed on a desktop by guessing", async (t) => {
+	const { s, file, start, result } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const trustedSender = publicId(key);
+	const w = start({ trustedSender, run: () => assert.fail("legacy dispatch") });
+	const db = new DatabaseSync(file);
+	db.prepare("INSERT INTO topics VALUES(?,?,?,?,?)").run(
+		"old",
+		randomUUID(),
+		"noop",
+		"danger-full-access",
+		JSON.stringify({ profile: settings(), owner: trustedSender }),
+	);
+	db.close();
+	const id = randomUUID();
+	await api(s, `/jobs/${id}`, {
+		request: seal(
 			s,
 			`request/${id}`,
-			signed(key, id, makeTask(action, "render", [message])),
-		);
-		await api(s, `/jobs/${id}`, { request });
-		await start({ trustedSender: publicId(key) }).step();
-		const answer = await result(id);
-		assert.equal(answer.ok, true);
-		const [args, input] = JSON.parse(answer.text);
-		assert.equal(input, message);
-		assert.equal(args[args.indexOf("--sandbox") + 1], "danger-full-access");
-		assert.equal(args[args.indexOf("--model") + 1], "gpt-6.3-astra");
-		assert.equal(
-			args[args.indexOf("-c") + 1],
-			'model_reasoning_effort="persistent"',
-		);
-		assert.equal(args.includes("resume"), action === "follow");
-		if (action === "follow") assert.equal(args.at(-2), thread);
-		assert.equal(args.at(-1), "-");
-	}
+			signed(key, id, makeTask("follow", "old", ["again"])),
+		),
+	});
+	await w.step();
+	assert.match((await result(id)).text, /旧版话题/);
 });
 
 import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
-test("sender CLI and worker CLI round trip with signed probe and fresh topic", async (t) => {
+test("signed probe and a missing desktop never start configured CLI executables", async (t) => {
 	const { s, h, dir } = await fixture(t);
 	const relayPath = resolve("relay.mjs");
 	const env = {
@@ -327,17 +382,7 @@ test("sender CLI and worker CLI round trip with signed probe and fresh topic", a
 			cwd: dir,
 			timeout: 12000,
 		});
-	writeFileSync(
-		env.CODEX_BIN,
-		`
- if(process.argv.includes('--version')) console.log("codex-cli 0.178.0")
- else {
-  console.log(JSON.stringify({type:"thread.started",thread_id:"${randomUUID()}"}))
-  console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"handled"}}))
-  console.log(JSON.stringify({type:"turn.completed"}))
- }
- `,
-	);
+	writeFileSync(env.CODEX_BIN, "throw new Error('CLI must not run')");
 	for (const [role, config] of Object.entries({ sender: s, home: h }))
 		writeFileSync(join(env.RELAY_DIR, `${role}.json`), JSON.stringify(config));
 	const pub = (await cli("sender-key")).stdout.trim();
@@ -349,12 +394,14 @@ test("sender CLI and worker CLI round trip with signed probe and fresh topic", a
 		await new Promise((r) => setTimeout(r, 40));
 	}
 	await step();
-	assert.match((await probe).stdout, /v2 signed sessions; codex-cli 0.178.0/);
-	const id = (await cli("new", "VJ", "test")).stdout.trim();
+	assert.match((await probe).stdout, /v3 desktop-only/);
+	const id = (await cli("new", "VJ", "--access", "read", "test")).stdout.trim();
 	await step();
-	const result = await cli("get", id);
-	assert.equal(result.stdout.trim(), "handled");
-	assert.equal(JSON.parse(result.stderr).access, "full");
+	await assert.rejects(
+		cli("get", id),
+		(err) => err.code === 2 && err.stdout.includes("完全访问"),
+	);
+	await assert.rejects(cli("ask", "VJ", "test"), /旧版/);
 });
 
 test(
@@ -417,71 +464,6 @@ test("agent profiles reject unsupported overrides and cannot switch on follow", 
 		makeTask("follow", "project", ["--agent", "kimi", "test"]),
 	);
 	assert.deepEqual(settings({ agent: "codex" }), settings());
-});
-
-test("only enabled agents run and follow uses the same CLI, directory and session after restart", async (t) => {
-	const { s, start, result, dir } = await fixture(t);
-	const key = generateKeyPairSync("ed25519").privateKey;
-	async function submit(task) {
-		const id = randomUUID();
-		const request = seal(s, `request/${id}`, signed(key, id, task));
-		await api(s, `/jobs/${id}`, { request });
-		await start({ trustedSender: publicId(key) }).step();
-		return result(id);
-	}
-	const message = "--help $(echo injected)\n你好";
-	for (const agent of ["kimi", "claude", "qoder", "antigravity"]) {
-		const env = `HOME_AGENT_${agent.toUpperCase()}_BIN`;
-		const original = process.env[env];
-		t.after(() => {
-			if (original === undefined) delete process.env[env];
-			else process.env[env] = original;
-		});
-		const task = makeTask("new", agent, ["--agent", agent], () => message);
-		process.env[env] = "relative.exe";
-		assert.match((await submit(task)).text, /未启用/);
-		const bin = join(dir, `${agent} mock.mjs`);
-		process.env[env] = bin;
-		writeFileSync(
-			bin,
-			`
-			import {readFileSync, writeFileSync, existsSync} from "node:fs";
-			import assert from "node:assert/strict";
-			const agent = "${agent}", message = ${JSON.stringify(message)};
-			const args = process.argv.slice(2);
-			const input = readFileSync(0, "utf8");
-			const follow = existsSync("session");
-			const id = follow ? readFileSync("session","utf8") : "${randomUUID()}";
-			if (agent === "kimi" && args[0] === "session") {
-				assert.equal(args[1], "list");
-				assert.equal(args[3], process.cwd());
-				console.log(JSON.stringify([{id}]));
-			} else {
-				if (agent === "kimi") {
-					assert.deepEqual(args, ["--prompt="+message,...(follow?["--session",id]:[])]);
-				} else if (agent === "antigravity") {
-					assert.deepEqual(args, ["--output-format","json","--print="+message,...(follow?["--conversation",id]:[])]);
-				} else {
-					assert.equal(input,message);
-					assert.deepEqual(args, ["-p",follow?"--resume":"--session-id",follow?id:args[2]]);
-				}
-				const text = agent + (follow?" again":" first");
-				writeFileSync("session", ["claude","qoder"].includes(agent)?args[2]:id);
-				console.log(agent === "antigravity" ? JSON.stringify({conversation_id:id,status:"SUCCESS",response:text}) : text);
-			}
-		`,
-		);
-		const first = await submit(task);
-		assert.equal(first.text, `${agent} first`);
-		assert.equal(first.session.agent, agent);
-		assert.equal(first.session.access, "native");
-		const follow = makeTask("follow", agent, [], () => message);
-		const second = await submit(follow);
-		assert.equal(second.text, `${agent} again`);
-		assert.deepEqual(second.session, first.session);
-		delete process.env[env];
-		assert.match((await submit(follow)).text, /未启用/);
-	}
 });
 
 test("parallel topics, in-order follow-ups, bounded capacity and independent probes", async (t) => {
