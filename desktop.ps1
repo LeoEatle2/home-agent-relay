@@ -58,8 +58,11 @@ try {
     return $edits[0].GetCurrentPattern($value)
   }
   function Texts { @(Controls $T::Text | ForEach-Object { $_.Current.Name -split "\r?\n" }) }
+  function IsBusy {
+    return (@(Buttons '^(Stop|Stop generating|Stop response|Interrupt|停止|停止生成|停止响应|中断)(\s.*)?$').Count -gt 0)
+  }
   function Idle {
-    if (@(Buttons '^(Stop|Stop generating|Stop response|Interrupt|停止|停止生成|停止响应|中断)(\s.*)?$').Count -gt 0) { Fail 'The selected client is busy' }
+    if (IsBusy) { Fail 'The selected client is busy' }
   }
   function CheckMode {
     if ($r.agent -eq 'codex') {
@@ -76,6 +79,7 @@ try {
   $result = @{ok=$true;id=$r.id;jobId=$r.jobId}
   if ($r.action -eq 'result') {
     $texts = @(Texts)
+    $result.busy = IsBusy
     $i = [array]::IndexOf($texts,[string]$start)
     $j = [array]::IndexOf($texts,[string]$end)
     if ($i -ge 0 -and $j -gt ($i+1)) {
@@ -86,6 +90,10 @@ try {
   if ($r.action -notin 'new','follow') { Fail 'Unknown desktop action' }
   Idle
   if ((Editor).Current.Value) { Fail 'Existing draft left intact' }
+  if ($r.action -eq 'follow' -and $r.agent -eq 'codex' -and $r.nativeId -and -not ((Texts) -match ([regex]::Escape($tag)))) {
+    Start-Process -FilePath ("codex://threads/" + $r.nativeId)
+    Start-Sleep -Milliseconds 1700
+  }
   if ($r.action -eq 'new') {
     if ($r.agent -eq 'codex') {
       # Only an opaque marker and a newly created, local workspace go in the link.
@@ -103,11 +111,14 @@ try {
   if ($editor.Current.Value.Trim() -cne $expected) { Fail 'Cannot confirm the new composer' }
   if ($r.action -eq 'follow' -and -not ((Texts) -match ([regex]::Escape($tag)))) { Fail 'Reopen the matching client conversation before continuing' }
   $body = "$tag $($r.topic)`n$($r.message)`n`nPlease put $start and $end on separate lines before and after your final answer. Do not use Markdown for these two lines."
+  if ($r.action -eq 'new' -and $r.agent -ne 'codex' -and ((Texts) -match 'HAR-[a-f0-9-]{36}')) { Fail 'Previous conversation still visible' }
   $editor.SetValue($body)
   Start-Sleep -Milliseconds 400
   Idle
   if ((Editor).Current.Value.Replace("`r","") -cne $body.Replace("`r","")) { Fail 'Composer did not accept message' }
-  ClickOne '^(Send|Send message|Submit|发送|发送消息|提交)(\s.*)?$'
+  $send = @(Buttons '^(Send|Send message|Submit|发送|发送消息|提交)(\s*[(（].*[)）])?$')
+  if ($send.Count -ne 1 -or (Editor).Current.Value.Replace("`r","") -cne $body.Replace("`r","")) { Fail 'Cannot confirm send control or draft' }
+  $send[0].GetCurrentPattern($invoke).Invoke()
   $result.submitted=$true
   Reply $result
 } catch { Fail ("Desktop controls unavailable at line " + $_.InvocationInfo.ScriptLineNumber) }

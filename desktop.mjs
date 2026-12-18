@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { adapters } from "./agents.mjs";
@@ -33,7 +35,7 @@ async function windows(request) {
 	);
 	job.child.stdin.on("error", () => {});
 	job.child.stdin.end(
-		Buffer.from(JSON.stringify(request)).toString("base64") + "\n",
+		`${Buffer.from(JSON.stringify(request)).toString("base64")}\n`,
 	);
 	try {
 		const result = JSON.parse((await job).stdout.trim().replace(/^\uFEFF/, ""));
@@ -60,6 +62,30 @@ export async function desktopAgents() {
 		return agents.filter((name) => clients.has(name));
 	} catch {
 		return [];
+	}
+}
+
+// The client keeps its own conversation IDs. Read only the ID whose first
+// message starts with our random marker in this workspace. Never edit history.
+export function codexThread(
+	id,
+	cwd,
+	home = process.env.CODEX_HOME || join(homedir(), ".codex"),
+) {
+	if (!validId(id)) return;
+	let db;
+	try {
+		db = new DatabaseSync(join(home, "state_5.sqlite"), { readOnly: true });
+		const rows = db
+			.prepare(
+				"SELECT id FROM threads WHERE archived=0 AND originator='Codex Desktop' AND cwd=? COLLATE NOCASE AND first_user_message GLOB ? LIMIT 2",
+			)
+			.all(cwd, `HAR-${id} *`);
+		if (rows.length === 1 && validId(rows[0].id)) return rows[0].id;
+	} catch {
+		// Other client schemas can still continue a visibly matching conversation.
+	} finally {
+		db?.close();
 	}
 }
 
@@ -94,6 +120,10 @@ export async function runDesktop(opts, driver = windows) {
 			action: thread ? "follow" : "new",
 			agent,
 			processes: clients.get(agent),
+			nativeId:
+				agent === "codex" && thread && driver === windows
+					? codexThread(id, cwd)
+					: undefined,
 			topic,
 			cwd,
 			message,
@@ -104,6 +134,7 @@ export async function runDesktop(opts, driver = windows) {
 		if (receipt.id !== id || receipt.jobId !== jobId || !receipt.submitted)
 			throw new AgentFailure("客户端未确认对应话题，未自动重试");
 		remember(id);
+		let lastBusy = Date.now();
 		for (;;) {
 			const result = await driver({
 				...req,
@@ -117,6 +148,11 @@ export async function runDesktop(opts, driver = windows) {
 					throw new AgentFailure("未获取客户端回复");
 				return result.text;
 			}
+			if (result.busy) lastBusy = Date.now();
+			if (Date.now() - lastBusy > 120000)
+				throw new AgentFailure(
+					"客户端连续两分钟未显示运行状态或可验证回复，请检查原会话。没有取消或重发任务。",
+				);
 			await new Promise((r) => setTimeout(r, 3000));
 		}
 	} finally {

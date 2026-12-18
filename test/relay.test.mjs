@@ -652,3 +652,28 @@ test("unlimited by default, signed live limits survive restart without interrupt
 	for (const invalid of ["0", "1.2", "-1", "1e3", "9007199254740992"])
 		assert.throws(() => makeTask("parallel", invalid, []));
 });
+
+import { codexThread } from "../desktop.mjs";
+
+test("only a unique matching desktop thread can be reopened", async (t) => {
+	const { dir } = await fixture(t);
+	const db = new DatabaseSync(join(dir, "state_5.sqlite"));
+	t.after(() => db.close());
+	db.exec(
+		"CREATE TABLE threads (id, archived, originator, cwd, first_user_message)",
+	);
+	const id = randomUUID(),
+		tag = randomUUID();
+	const add = (source, path) =>
+		db
+			.prepare("INSERT INTO threads VALUES(?,0,?,?,?)")
+			.run(id, source, path, `HAR-${tag} project`);
+	add("codex_exec", dir);
+	add("Codex Desktop", "other");
+	assert.equal(codexThread(tag, dir, dir), undefined);
+	add("Codex Desktop", dir);
+	assert.equal(codexThread(tag, dir, dir), id);
+	assert.equal(codexThread(randomUUID(), dir, dir), undefined);
+	add("Codex Desktop", dir);
+	assert.equal(codexThread(tag, dir, dir), undefined);
+});
