@@ -655,10 +655,13 @@ test("unlimited by default, signed live limits survive restart without interrupt
 
 import { codexThread } from "../desktop.mjs";
 
-test("only a unique matching desktop thread can be reopened", async (t) => {
-	const { dir } = await fixture(t);
+test("only a unique matching desktop thread can be reopened", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "desktop-index-"));
 	const db = new DatabaseSync(join(dir, "state_5.sqlite"));
-	t.after(() => db.close());
+	t.after(() => {
+		db.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
 	db.exec(
 		"CREATE TABLE threads (id, archived, originator, cwd, first_user_message)",
 	);
