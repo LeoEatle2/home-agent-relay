@@ -269,7 +269,11 @@ test("desktop v3 cannot be downgraded to an exec envelope", () => {
 	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 	for (const action of ["new", "follow"]) {
 		const id = randomUUID();
-		const env = signed(privateKey, id, makeTask(action, "demo", ["test"]));
+		const env = signed(
+			privateKey,
+			id,
+			makeTask(action, "demo", ["--desktop", "test"]),
+		);
 		assert.equal(env.v, 3);
 		assert.throws(() => verified(publicKey, id, { ...env, v: 2 }));
 		assert.equal(verified(publicKey, id, env).action, action);
@@ -292,7 +296,7 @@ test("desktop clients bind new and follow to one topic, reject mismatches and ne
 			const task = makeTask(
 				action,
 				agent,
-				action === "new" ? ["--agent", agent, "Test"] : ["again"],
+				action === "new" ? ["--desktop", "--agent", agent, "Test"] : ["again"],
 			);
 			await api(s, `/jobs/${jobId}`, {
 				request: seal(s, `request/${jobId}`, signed(key, jobId, task)),
@@ -368,7 +372,7 @@ import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
-test("signed probe and a missing desktop never start configured CLI executables", async (t) => {
+test("v4 probe and explicit desktop task do not start CLI inference", async (t) => {
 	const { s, h, dir } = await fixture(t);
 	const relayPath = resolve("relay.mjs");
 	const env = {
@@ -382,7 +386,10 @@ test("signed probe and a missing desktop never start configured CLI executables"
 			cwd: dir,
 			timeout: 12000,
 		});
-	writeFileSync(env.CODEX_BIN, "throw new Error('CLI must not run')");
+	writeFileSync(
+		env.CODEX_BIN,
+		"if(process.argv[2]==='--version')console.log('codex-cli 0.178.0');else throw Error('CLI must not run')",
+	);
 	for (const [role, config] of Object.entries({ sender: s, home: h }))
 		writeFileSync(join(env.RELAY_DIR, `${role}.json`), JSON.stringify(config));
 	const pub = (await cli("sender-key")).stdout.trim();
@@ -394,8 +401,10 @@ test("signed probe and a missing desktop never start configured CLI executables"
 		await new Promise((r) => setTimeout(r, 40));
 	}
 	await step();
-	assert.match((await probe).stdout, /v3 desktop-only/);
-	const id = (await cli("new", "VJ", "--access", "read", "test")).stdout.trim();
+	assert.match((await probe).stdout, /v4 hybrid.*codex@0.178.0/);
+	const id = (
+		await cli("new", "VJ", "--desktop", "--access", "read", "test")
+	).stdout.trim();
 	await step();
 	await assert.rejects(
 		cli("get", id),
@@ -717,4 +726,107 @@ test("desktop history is scoped to a single thread, job and final answer", (t) =
 	assert.deepEqual(desktopTurn(id, job, dir), { text: "OK" });
 	db.exec("UPDATE thread_turns SET status='failed'");
 	assert.deepEqual(desktopTurn(id, job, dir), { failed: true });
+});
+
+test("v4 CLI routing, native IDs, display failure isolation and restart-safe follow", async (t) => {
+	const { dir, start, result, s } = await fixture(t);
+	const key = generateKeyPairSync("ed25519").privateKey;
+	const bin = join(dir, "test agent.mjs");
+	const names = ["CODEX_BIN", "HOME_AGENT_KIMI_BIN"];
+	for (const name of names) {
+		const old = process.env[name];
+		t.after(() => {
+			if (old === undefined) delete process.env[name];
+			else process.env[name] = old;
+		});
+		process.env[name] = bin;
+	}
+	const codexId = randomUUID();
+	writeFileSync(
+		bin,
+		`
+ import {existsSync,writeFileSync,readFileSync} from 'node:fs'
+ import assert from 'node:assert/strict'
+ const args=process.argv.slice(2)
+ const emit=e=>console.log(JSON.stringify(e))
+ if(args[0]==="exec"){
+  const text=readFileSync(0,'utf8')
+  assert.equal(args.includes('resume'),text==='continue')
+  if(text==='continue')assert.equal(args.at(-2),'${codexId}')
+  assert.equal(args[args.indexOf('--sandbox')+1],'read-only')
+  assert.equal(args[args.indexOf('--model')+1],'gpt-6.3-astra')
+  assert.ok(args.includes('model_reasoning_effort="persistent"'))
+  emit({type:'thread.started',thread_id:'${codexId}'})
+  emit({type:'turn.started'})
+  emit({type:'item.completed',item:{type:'agent_message',text}})
+  emit({type:'turn.completed'})
+ }else if(args[0]==="session"){
+  assert.equal(args[1],"list")
+  assert.equal(args[args.indexOf("--cwd")+1],process.cwd())
+  emit(existsSync('id')?[{id:'k-102'}]:[])
+ }else{
+  const msg=args.at(-1).slice('--prompt='.length)
+  if(msg==='locked'){process.stderr.write('Session locked sensitive-text');process.exit(4)}
+  if(msg==='bad login'){process.stderr.write('invalid_grant private-secret');process.exit(1)}
+  if(existsSync('id'))assert.deepEqual(args.slice(0,-1),['--session','k-102'])
+  else {assert.equal(args.length,1);writeFileSync('id','k-102')}
+  console.log('• '+msg)
+ }
+ `,
+	);
+	const shown = [];
+	const send = async (action, topic, args) => {
+		const id = randomUUID();
+		const task = makeTask(action, topic, args);
+		const envelope = signed(key, id, task);
+		assert.equal(envelope.v, task.desktopOnly ? 3 : 4);
+		assert.throws(() =>
+			verified(trust(publicId(key)), id, {
+				...envelope,
+				v: envelope.v === 4 ? 3 : 4,
+			}),
+		);
+		await api(s, `/jobs/${id}`, {
+			request: seal(s, `request/${id}`, envelope),
+		});
+		const worker = start({
+			trustedSender: publicId(key),
+			show: async (agent, thread) => {
+				shown.push([agent, thread]);
+				if (agent === "codex") throw Error("display unavailable");
+				return "shared-history";
+			},
+		});
+		await worker.step();
+		return result(id);
+	};
+	const first = await send("new", "codex", ["--access", "read", "hello"]);
+	assert.equal(first.text, "hello");
+	assert.equal(first.session.transport, "cli");
+	assert.equal(first.session.thread, codexId);
+	assert.equal(first.session.display, "open-failed");
+	const rejected = await send("follow", "codex", ["--desktop", "wrong"]);
+	assert.equal(rejected.ok, false);
+	const again = await send("follow", "codex", ["continue"]);
+	assert.equal(again.text, "continue");
+	assert.equal(again.session.thread, codexId);
+	const k = await send("new", "kimi", ["--agent", "kimi", "hello"]);
+	assert.equal(k.text, "hello");
+	assert.equal(k.session.thread, "k-102");
+	assert.equal(k.session.display, "shared-history");
+	assert.equal(k.session.transport, "cli");
+	assert.notEqual(first.session.cwd, k.session.cwd);
+	const k2 = await send("follow", "kimi", ["continue"]);
+	assert.equal(k2.session.thread, "k-102");
+	assert.equal(k2.text, "continue");
+	assert.deepEqual(shown, [
+		["codex", codexId],
+		["kimi", "k-102"],
+	]);
+	const locked = await send("follow", "kimi", ["locked"]);
+	assert.match(locked.text, /占用/);
+	assert.doesNotMatch(locked.text, /sensitive/);
+	const bad = await send("new", "login", ["--agent", "kimi", "bad login"]);
+	assert.match(bad.text, /登录/);
+	assert.doesNotMatch(bad.text, /private-secret/);
 });

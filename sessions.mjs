@@ -92,11 +92,11 @@ export function trust(id) {
 // Keep the prompt inside the signed body. V1 workers reject envelopes without a message.
 // A v2 worker ignores unknown profile fields. Bind the transport to the
 // signature version so a rollback can never send desktop prompts to exec.
-const version = (action) => (["new", "follow"].includes(action) ? 3 : 2);
+const version = (action) => (["new", "follow"].includes(action) ? 4 : 2);
 const bytes = (v, id, body) =>
 	Buffer.from(`home-codex/session/v${v}/${id}/${body}`);
 export function signed(key, id, task) {
-	const v = version(task.action);
+	const v = task.desktopOnly === true ? 3 : version(task.action);
 	const body = JSON.stringify(task);
 	return {
 		v,
@@ -107,7 +107,7 @@ export function signed(key, id, task) {
 export function verified(key, id, envelope) {
 	if (
 		!key ||
-		![2, 3].includes(envelope?.v) ||
+		![2, 3, 4].includes(envelope?.v) ||
 		typeof envelope.body !== "string" ||
 		typeof envelope.signature !== "string" ||
 		!verify(
@@ -119,7 +119,8 @@ export function verified(key, id, envelope) {
 	)
 		throw Error("未启用签名任务或签名无效");
 	const task = JSON.parse(envelope.body);
-	if (version(task.action) !== envelope.v)
+	const legacyDesktop = envelope.v === 3 && version(task.action) === 4;
+	if (!legacyDesktop && version(task.action) !== envelope.v)
 		throw Error("请升级发送端后使用客户端会话");
 	if (
 		!Number.isSafeInteger(task.created) ||
@@ -144,7 +145,7 @@ export function verified(key, id, envelope) {
 		task.profile = settings(task.profile);
 	} else if (task.action !== "follow" || task.profile !== undefined)
 		throw Error("请通过 new 新建会话，follow 不能覆盖会话配置");
-	return task;
+	return { ...task, desktopOnly: legacyDesktop };
 }
 
 export function makeTask(
@@ -167,13 +168,14 @@ export function makeTask(
 		options:
 			action === "new"
 				? {
+						desktop: { type: "boolean" },
 						agent: { type: "string" },
 						model: { type: "string" },
 						effort: { type: "string" },
 						access: { type: "string" },
 						persistent: { type: "boolean" },
 					}
-				: {},
+				: { desktop: { type: "boolean" } },
 	});
 	if (values.persistent && values.effort)
 		throw Error("请只指定 --effort 或 --persistent");
@@ -181,5 +183,12 @@ export function makeTask(
 	const profile = action === "new" ? settings(values) : undefined;
 	const message = positionals.length ? positionals.join(" ") : stdin();
 	if (!message.trim()) throw Error("请提供任务内容");
-	return { action, topic, message, profile, created };
+	return {
+		action,
+		topic,
+		message,
+		profile,
+		created,
+		desktopOnly: values.desktop,
+	};
 }

@@ -127,7 +127,7 @@ async function main() {
 			await api(c, `/jobs/${id}`, { request });
 			if (command !== "probe" && command !== "parallel") return console.log(id);
 		} else if (command === "send" || command === "ask") {
-			throw Error("旧版 send/ask 可能触发 CLI，请使用签名 new/follow");
+			throw Error("旧版 send/ask 已停用，请使用签名 new/follow");
 		}
 		if (!validId(id)) throw Error("请指定消息 ID");
 		const until = Date.now() + 300000;
@@ -147,7 +147,7 @@ async function main() {
 		throw Error(`等待超时，任务未取消。继续查询：node relay.mjs wait ${id}`);
 	} else {
 		throw Error(
-			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | new TOPIC [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [TEXT] | get/wait ID",
+			"用法：node relay.mjs init URL | server | worker DIR [--auto-read | --write | --trust-full PUBKEY [--parallel N|unlimited]] | sender-key | probe | parallel N|unlimited | new TOPIC [--desktop] [--agent codex|kimi|claude|antigravity|qoder] [--model NAME] [--effort LEVEL | --persistent] [--access read|write|full|native] [TEXT] | follow TOPIC [--desktop] [TEXT] | get/wait ID",
 		);
 	}
 }

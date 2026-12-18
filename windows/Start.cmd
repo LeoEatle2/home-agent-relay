@@ -13,6 +13,6 @@ if not exist "%RELAY_DIR%\home.json" (
  if errorlevel 1 goto done
 )
 if not exist "%TASK_DIR%" mkdir "%TASK_DIR%"
-echo Pairing complete. Use the signed desktop launcher from the trusted Mac.
+echo Pairing complete. Use the signed v4 launcher from the trusted Mac.
 :done
 pause

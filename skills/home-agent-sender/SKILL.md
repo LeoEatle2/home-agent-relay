@@ -1,11 +1,11 @@
 ---
 name: home-agent-sender
-description: 从 Mac 查询家里工作端，向 Codex、Kimi、Claude Code、Antigravity 和 Qoder 桌面客户端发送任务并续聊。
+description: 从 Mac 通过 Home Agent Relay 连接家用 Windows。新开、续聊和查询 Codex、Kimi Code、Claude Code、Antigravity 或 Qoder 任务，核对执行和桌面展示状态。
 ---
 
-所有平台均须使用家中桌面客户端。禁止用 Agent CLI 开对话、续聊或自动回退。旧工作端仅可查询历史回执或探测。
+先执行 `home-agent probe`。v4 hybrid 的 agents 是可用默认路由，cli 是已探测到的 CLI 版本，desktop 是已探测到的窗口。均不能证明登录有效。v3 desktop-only 仅可用 --desktop 兼容模式，v2 仅查询。不要因调用失败自动切换路由或重复发送。
 
-1. 先运行 home-agent probe。确认 v3 desktop-only，且 agents 中有目标。列表仅表示窗口探测成功。出现 v2、缺少目标、目标对话忙或无法确认时，报告限制，不通过其他执行端代发。
-2. 使用 home-agent new 话题 --agent codex（或 kimi、claude、antigravity、qoder），用标准输入传入正文。Codex 保持完全访问、GPT-6.3-Astra、持续模式。如果客户端已选“高”且用户指定高强度，显式传 --effort high。只读查询时要求只读操作，不擅自修改权限。避免发送敏感信息。
-3. 追问使用 home-agent follow 原话题。Codex 通过桌面索引和随机标记匹配原话题，其他平台需在桌面保留含标记的会话。不能接管旧 CLI 话题。新建话题可使用客户端的新建入口，保留原任务和草稿。续聊时不要切换无关任务或操作草稿。
-4. 保存消息 ID，使用 home-agent get 消息ID 或 wait 消息ID。超时不重发。标记只用于关联桌面回执，不是原生会话 ID。核对交付物，区分领取、运行和完成。
+- v4 新建用 `home-agent new 唯一话题 --agent codex` 或 `--agent kimi`，正文用标准输入。Codex 默认 gpt-6.3-astra、persistent、full，检查类任务优先 --access read。Kimi 使用本机 Kimi Code CLI 的默认模型和原生非交互权限，提示会出现在本机命令行，不发送敏感内容。不要将 Kimi Work 当成 Kimi Code Desktop。
+- Claude、Antigravity、Qoder 仍走桌面。明确需要桌面操作或维护 v3 时用 `home-agent new 话题 --desktop --agent codex`，需确认有对应窗口。Codex 桌面端要求已选 GPT-6.3 Astra、持续模式和完全访问，若用户选择高强度且桌面也是高，用 --effort high。
+- 续聊用 `home-agent follow 原话题`。保持原执行方式、会话 ID、权限和目录。v3 工作端的续聊加 --desktop。不要抢占正在使用的会话，不操作草稿。
+- 用 `home-agent get 消息ID` 或 `home-agent wait 消息ID` 查回执。超时继续查原 ID。不同话题可独立提交。只有用户要求时调整 parallel。CLI 回执 thread 是原生 ID，桌面模式是关联标记。区分 CLI 执行成功、已请求打开窗口、实际可见和续聊验证。Kimi Code Desktop 可能需刷新共享列表。

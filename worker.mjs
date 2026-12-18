@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface as prompt } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
+import { cliAgents, runCli } from "./cli.mjs";
 import { AgentFailure, desktopAgents, runDesktop } from "./desktop.mjs";
 import {
 	api,
@@ -127,10 +128,14 @@ export function worker(config, file, directory, options = {}) {
 			};
 		}
 		if (controlled && task.action === "probe") {
-			const agents = await desktopAgents();
+			const [windows, cli] = await Promise.all([desktopAgents(), cliAgents()]);
+			const routes = [
+				...cli.map((s) => s.split("@")[0]),
+				...windows.filter((name) => !["codex", "kimi"].includes(name)),
+			];
 			return {
 				ok: true,
-				text: `v3 desktop-only; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${agents.join(",") || "none"}`,
+				text: `v4 hybrid; parallel=${parallelApi ? parallel : 1}; running=${running.size}; agents=${routes.join(",") || "none"}; cli=${cli.join(",") || "none"}; desktop=${windows.join(",") || "none"}`,
 			};
 		}
 		if (!task) return { ok: false, text: "消息无效" };
@@ -145,7 +150,9 @@ export function worker(config, file, directory, options = {}) {
 			return { ok: false, text: "请求无效或超过 24 小时，未执行" };
 		}
 		const old = db.prepare("SELECT * FROM topics WHERE topic=?").get(topic);
-		let profile,
+		let transport = "desktop",
+			display,
+			profile,
 			workdir = cwd,
 			permission = sandbox;
 		if (controlled) {
@@ -156,14 +163,19 @@ export function worker(config, file, directory, options = {}) {
 						text: "话题已存在，请换名新开或使用 follow 续聊",
 					};
 				profile = task.profile;
+				if (!task.desktopOnly && (!profile.agent || profile.agent === "kimi"))
+					transport = "cli";
 				workdir = join(cwd, `session-${job.id}`);
 				mkdirSync(workdir, { mode: 0o700 });
 			} else {
 				if (!old?.session)
 					return { ok: false, text: "找不到已签名的会话，请使用 new" };
 				const saved = JSON.parse(old.session);
-				if (saved.transport !== "desktop")
-					return { ok: false, text: "旧版话题未绑定客户端，不能通过 CLI 续聊" };
+				if (
+					!["desktop", "cli"].includes(saved.transport) ||
+					(task.desktopOnly && saved.transport !== "desktop")
+				)
+					return { ok: false, text: "旧版话题或执行方式不匹配，请另开话题" };
 				if (
 					saved.owner !== options.trustedSender ||
 					dirname(old.cwd) !== cwd ||
@@ -171,6 +183,7 @@ export function worker(config, file, directory, options = {}) {
 				)
 					return { ok: false, text: "签名方或工作目录不匹配" };
 
+				transport = saved.transport;
 				profile = settings(saved.profile);
 				workdir = old.cwd;
 			}
@@ -203,7 +216,7 @@ export function worker(config, file, directory, options = {}) {
 					profile
 						? JSON.stringify({
 								owner: options.trustedSender,
-								transport: "desktop",
+								transport,
 								profile,
 							})
 						: null,
@@ -215,16 +228,22 @@ export function worker(config, file, directory, options = {}) {
 				? {
 						session: {
 							topic,
+							display,
 							thread,
 							cwd: workdir,
-							transport: "desktop",
+							transport,
 							...profile,
 						},
 					}
 				: {};
 		let text;
 		try {
-			text = await (options.run ?? runDesktop)({
+			const runner = transport === "cli" ? runCli : runDesktop;
+			text = await (options.run ?? runner)({
+				show: options.show,
+				displayed: (status) => {
+					display = status;
+				},
 				topic,
 				jobId: job.id,
 				cwd: workdir,

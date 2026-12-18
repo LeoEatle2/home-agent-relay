@@ -10,7 +10,7 @@ umask 077
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 key=$(node relay.mjs sender-key)
-cp relay.mjs protocol.mjs sessions.mjs agents.mjs desktop.mjs desktop.ps1 worker.mjs server.mjs windows/check.mjs "$stage/"
+cp relay.mjs protocol.mjs sessions.mjs agents.mjs cli.mjs desktop.mjs desktop.ps1 worker.mjs server.mjs windows/check.mjs "$stage/"
 node --input-type=module -e '
 import {readFileSync,writeFileSync} from "node:fs"
 import {join} from "node:path"
