@@ -10,7 +10,7 @@ umask 077
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 key=$(node relay.mjs sender-key)
-cp relay.mjs protocol.mjs sessions.mjs agents.mjs cli.mjs worker.mjs server.mjs updates.mjs control.mjs windows/check.mjs "$stage/"
+cp relay.mjs protocol.mjs sessions.mjs agents.mjs cli.mjs worker.mjs server.mjs updates.mjs control.mjs windows/check.mjs windows/Relay-Recovery.ps1 "$stage/"
 node --input-type=module -e '
 import {readFileSync,writeFileSync} from "node:fs"
 import {join} from "node:path"
@@ -19,4 +19,4 @@ writeFileSync(join(process.argv[1],"endpoint.json"),JSON.stringify({url,ca}))
 ' "$stage"
 sed "s/__PUBLIC_KEY__/$key/g" windows/Start-Full.cmd.in | awk '{printf "%s\r\n",$0}' > "$stage/Start-Full.cmd"
 cd "$stage"
-zip -q "$OUT" *.mjs endpoint.json Start-Full.cmd
+zip -q "$OUT" *.mjs endpoint.json Start-Full.cmd Relay-Recovery.ps1

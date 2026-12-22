@@ -67,3 +67,20 @@ bash deploy/publish.sh --push
 export RELAY_DIR="$HOME/.home-relay"
 OUT="$HOME/Downloads/Home-Agent-v5.zip" sh windows/upgrade.sh
 ```
+
+### Windows 登录后自动恢复（可选）
+
+已配对并使用 `Start-Full.cmd` 的电脑可以选择 `Relay-Recovery.ps1`。它使用同一台 Mac 的签名公钥和原有完整访问权限。只读工作端请继续使用原启动方式。
+
+将升级包解压到本机固定目录。在原工作端空闲并退出后，先用 Windows PowerShell 运行以下命令，确认能正常启动。
+
+```powershell
+powershell.exe -NoProfile -File ".\Relay-Recovery.ps1"
+```
+
+如需登录后自动恢复，在 `shell:startup` 中备份并替换原启动快捷方式。目标填写 `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -File "脚本的绝对路径"`。只保留一个启动项。监控程序由登录用户运行，不需要管理员权限。
+
+- 网络检查失败或主进程退出后，等待 15 秒再检查。监控程序每分钟记录主进程是否仍在运行。子进程心跳和连接超时由 Relay 自身处理。
+- 查看 `%LOCALAPPDATA%\HomeCodexRelay\recovery.log`。进程存活不能证明 Mac 端消息已送达，请从已配对的 Mac 发送 `status` 确认。
+- 维护时，在同一目录创建空文件 `recovery.pause`。等日志出现 `monitor paused` 后，再单独停止空闲的 Relay。移除该文件并重新打开快捷方式即可恢复。
+- 如果监控程序自身退出，需要重新打开快捷方式或重新登录。电脑注销、休眠或关机时无法接收任务。
