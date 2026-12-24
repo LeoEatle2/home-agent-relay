@@ -28,6 +28,7 @@ const efforts = new Set([
 	"persistent",
 ]);
 export const controlActions = new Set([
+	"mac-inbox-v1",
 	"probe",
 	"status",
 	"restart",
@@ -166,6 +167,16 @@ export function verified(key, id, envelope) {
 	)
 		throw Error("消息过期");
 	if (controlActions.has(task.action)) {
+		if (task.action === "mac-inbox-v1") {
+			if (Math.abs(Date.now() - task.created) > 120000)
+				throw Error("收件请求已过期");
+			const { op, id, text } = task;
+			if (op === "reply" && validId(id) && typeof text === "string" &&
+				text.trim() && Buffer.byteLength(text) <= 16384)
+				return { action: task.action, op, id, text };
+			if (op === "check" || op === "pull") return { action: task.action, op };
+			throw Error("收件操作无效");
+		}
 		if (
 			["status", "restart", "cancel"].includes(task.action) &&
 			Math.abs(Date.now() - task.created) > 120000

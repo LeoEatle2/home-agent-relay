@@ -1,6 +1,6 @@
 // Only the supervisor subscribes. The child receives task IDs, never control requests.
 
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { cliAgents, killTree } from "./cli.mjs";
@@ -188,6 +188,10 @@ export function startControl(config, dir, store, publicKey, actions) {
 	}
 
 	async function command(task) {
+		if (task.action === "mac-inbox-v1") {
+			const { exchange } = await import("./mac-mail.mjs");
+			return JSON.stringify(await exchange(store, task, stop.signal));
+		}
 		if (task.action === "restart") {
 			actions.restart();
 			return `Worker restart requested; ${status()}`;
@@ -289,6 +293,12 @@ export function startControl(config, dir, store, publicKey, actions) {
 	}
 
 	const stream = subscribe(config, "/events", stop.signal, (event) => {
+		if (event === "ready") {
+			try {
+				writeFileSync(join(store, "last-sse-ready.json"),
+					JSON.stringify({ pid: process.pid, readyAt: new Date().toISOString() }), { mode: 0o600 });
+			} catch (err) { console.error("SSE status", err.code); }
+		}
 		if (event === "ready" || event === "release") actions.check();
 		if (event !== "release") wake.ring();
 	}).catch((err) => {
