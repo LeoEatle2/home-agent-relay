@@ -22,16 +22,43 @@ export function snapshot(db) {
 		FROM tasks ORDER BY (status='running') DESC,started_at DESC,rowid DESC`).all();
 }
 
-export function render(rows) {
+// Topic strings are transport identifiers. Never persist them as conversation titles.
+// The desktop can populate the name asynchronously, after thread.started.
+export function displayTitle(row,names) {
+	const name = names.get(row.thread)?.trim();
+	if (!name || name===row.topic || name==="Relay · "+row.topic) {
+		if (!validId(row.thread)) return row.status==="failed" ? "会话启动失败" : "正在创建会话";
+		return "等待 Codex 命名";
+	}
+	return Array.from(name.replace(/[\p{Cc}\p{Bidi_Control}]/gu," ").replace(/\s+/g," ")).slice(0,72)
+		.join("").replace(/[\\\[\]|*_`<>~&]/gu, c=>"&#"+c.codePointAt(0)+";");
+}
+
+export async function readTitles(call,rows) {
+	const ids=[...new Set(rows.filter(r=>r.pos===1 && r.agent==="codex" && validId(r.thread))
+		.map(r=>r.thread))];
+	const names=new Map();
+	for (let i=0;i<ids.length;i+=100) {
+		const includedThreadIds=ids.slice(i,i+100);
+		const result=await call("thread/list",{includedThreadIds,sourceKinds:["exec"],
+			useStateDbOnly:true,limit:100});
+		for(const t of result.data)
+			if(includedThreadIds.includes(t.id) && typeof t.name==="string" && t.name.trim())
+				names.set(t.id,t.name);
+	}
+	return names;
+}
+
+export function render(rows,names=new Map()) {
 	const latest = rows.filter(r => r.pos === 1);
 	const lines = ["# Relay 远程任务", "",
 		"**执行中 " + rows.filter(r=>r.status==="running").length + "**　·　" +
 		latest.length + " 个话题　·　" + rows.length + " 次任务", "",
 		"按话题显示最近一轮。点击带链接的 Codex 话题打开原会话。没有会话 ID 的任务仅显示状态。", "",
-		"| 状态 | 话题 | 客户端 | 轮次 | 最近变化（本机时间） |",
+		"| 状态 | 任务 | 客户端 | 轮次 | 最近变化（本机时间） |",
 		"| :--- | :--- | :--- | ---: | :--- |"];
 	for (const r of latest) {
-		const title = safe(r.topic);
+		const title = displayTitle(r,names);
 		const label = r.agent === "codex" && validId(r.thread)
 			? "[" + title + "](" + link(r.thread) + ")" : title;
 		lines.push("| " + [statusNames[r.status] || "待确认", label, safe(r.agent),
@@ -94,10 +121,11 @@ export async function syncThread(call, row) {
 		if (!section) section=(await call("threadSection/create",{name:sectionName})).section;
 		await call("thread/section/move",{threadId,sectionId:section.id});
 	}
-	if (!t.name) await call("thread/name/set",{threadId,name:"Relay · "+row.topic});
+	// Leave native auto-titles and user renames entirely under Codex control.
 	const result=await call("thread/list",{includedThreadIds:[threadId],
 		sourceKinds:["exec"],useStateDbOnly:true,limit:1});
 	if (!result.data.some(r=>r.id===threadId && r.section?.id)) throw Error("not-indexed");
+	return result.data.find(r=>r.id===threadId)?.name || t.name;
 }
 
 // v5's installed signed worker only opens the first turn. Newer workers mark
@@ -121,7 +149,16 @@ export async function monitor(dir,parent,bin) {
 		guard.close();db.close(); if(e.errcode===5) return; throw e;
 	}
 	const since=Date.now(), handled=new Set(), queue=new Map();
-	let version,previous,initial=true,working=false;
+	let version,previous,initial=true,working=false,rows=[],names=new Map();
+	let titleRefresh=0, refreshAttempts=0;
+	function updateList() {
+		const content=render(rows,names);
+		if (content===previous) return;
+		const temp=file+"."+process.pid+".tmp";
+		writeFileSync(temp,content,{mode:0o600});
+		renameSync(temp,file);
+		previous=content;
+	}
 	const apiEnabled=process.env.HOME_AGENT_SHOW!=="off";
 	async function processQueue(){
 		if(working||!queue.size) return;
@@ -139,7 +176,9 @@ export async function monitor(dir,parent,bin) {
 						item.opened=true;
 						log(status,row);
 					}
-					await withDesktop(bin,call=>syncThread(call,row));
+					const title=await withDesktop(bin,call=>syncThread(call,row));
+					if (title) names.set(row.thread,title);
+					else {titleRefresh=Date.now()+12000;refreshAttempts=0;}
 					log("indexed",row);
 					queue.delete(id);
 				} catch(e) {
@@ -158,23 +197,37 @@ export async function monitor(dir,parent,bin) {
 			try {
 				const current=db.prepare("PRAGMA data_version").get().data_version;
 				if(current!==version) {
-					const rows=snapshot(db),content=render(rows);
-					if (content!==previous) {
-						const temp=file+"."+process.pid+".tmp";
-						writeFileSync(temp,content,{mode:0o600});
-						renameSync(temp,file);
-						previous=content;
+					const next=snapshot(db);
+					if (initial || next.length!==rows.length || next.some((r,i)=>
+						r.job_id!==rows[i]?.job_id || r.status!==rows[i]?.status || r.thread!==rows[i]?.thread)) {
+						titleRefresh=initial?0:Date.now()+5000;
+						refreshAttempts=0;
 					}
+					rows=next;
 					for(const row of rows) {
 						if(!apiEnabled||row.agent!=="codex"||!validId(row.job_id)||!validId(row.thread)||
 							handled.has(row.job_id)||row.started_at<since && row.status!=="running")continue;
 						handled.add(row.job_id);
 						queue.set(row.job_id,{row,active:initial && row.status==="running",
-							attempts:0,after:Date.now()+1000,opened:false});
+							attempts:0,after:Date.now()+1000,
+							opened:initial && process.argv.includes("--refresh-only")});
 					}
 					version=current;initial=false;
 				}
 				await processQueue();
+				if(apiEnabled && bin && Date.now()>=titleRefresh) {
+					titleRefresh=Infinity;
+					try {
+						const currentNames=await withDesktop(bin,call=>readTitles(call,rows));
+						for(const [id,title] of currentNames) names.set(id,title);
+						if(rows.some(r=>r.pos===1 && r.agent==="codex" && validId(r.thread) &&
+							!names.has(r.thread)) && refreshAttempts++<3) titleRefresh=Date.now()+30000;
+					} catch {
+						if(refreshAttempts++<3) titleRefresh=Date.now()+30000;
+						log("title-refresh-failed");
+					}
+				}
+				updateList();
 			} catch(e) {log("snapshot-"+(e.code||"failed"));}
 			await delay(1700);
 		}

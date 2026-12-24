@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { snapshot,render,syncThread,shouldOpen } from "../relay-display.mjs";
+import { snapshot,render,syncThread,shouldOpen,readTitles,displayTitle } from "../relay-display.mjs";
 
 const thread=randomUUID();
 const row={job_id:randomUUID(),thread,topic:"demo",agent:"codex",turn_no:2};
@@ -33,21 +33,38 @@ test("dashboard updates a single row on follow and excludes prompt, output and u
 	assert.match(render(snapshot(d)),/执行中 0/);
 	d.close();
 });
-test("native section and name registration uses only metadata, never a model turn",async()=>{
+test("registration leaves an untitled thread alone for native automatic naming",async()=>{
 	const seen=[];
 	const call=async(method,p)=>{
 		seen.push(method);
 		if(method==="thread/read")return {thread:{id:thread,source:"exec"}};
 		if(method==="threadSection/list")return {data:[{name:"Relay 远程任务",id:"sec"}]};
 		if(method==="thread/section/move"){assert.equal(p.sectionId,"sec");return {};}
-		if(method==="thread/name/set"){assert.equal(p.name,"Relay · demo");return {};}
 		if(method==="thread/list"){assert.deepEqual(p.sourceKinds,["exec"]);return {data:[{id:thread,section:{id:"sec"}}]};}
 		throw Error(method);
 	};
 	await syncThread(call,row);
-	assert.equal(seen.length,5);
+	assert.equal(seen.length,4);
+	assert.ok(!seen.includes("thread/name/set"));
 	await assert.rejects(syncThread(call,{...row,thread:null}));
 	await assert.rejects(syncThread(async()=>({thread:{id:thread,source:"cli"}}),row));
+});
+test("list follows delayed native and custom titles without publishing topic codes",async()=>{
+	const task={...row,pos:1,turns:1,status:"running",started_at:100,topic:"task-1234abcd"};
+	let name=null;
+	const call=async(method,p)=>{
+		assert.equal(method,"thread/list");
+		assert.deepEqual(p.includedThreadIds,[thread]);
+		assert.deepEqual(p.sourceKinds,["exec"]);
+		return {data:[{id:thread,name,preview:"private prompt"}]};
+	};
+	for(const value of [null,"Relay · task-1234abcd","检查上传进度","自定义名字"]){
+		name=value;
+		const result=render([task],await readTitles(call,[task]));
+		assert.doesNotMatch(result,/task-1234abcd|private prompt/);
+		assert.ok(result.includes(!name||name.startsWith("Relay")?"等待 Codex 命名":name));
+	}
+	assert.doesNotMatch(displayTitle(task,new Map([[thread,"标题](url) | <b>\n"]])),/\]|\||<|\n/);
 });
 test("an existing title and user-chosen section are preserved",async()=>{
 	await syncThread(async method=>{
