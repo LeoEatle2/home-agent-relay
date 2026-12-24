@@ -129,7 +129,7 @@ const ps = () =>
 	);
 const desktopOpts = { timeout: 12000, windowsHide: true };
 
-async function showDesktop(agent, id) {
+export async function showDesktop(agent, id) {
 	if (process.env.HOME_AGENT_SHOW === "off") return "disabled";
 	if (agent === "codex") {
 		if (!validId(id)) throw Error("invalid thread");
@@ -141,7 +141,7 @@ async function showDesktop(agent, id) {
 					"-NoProfile",
 					"-NonInteractive",
 					"-Command",
-					`Start-Process -FilePath '${link}'`,
+					`$ErrorActionPreference='Stop'; Start-Process -FilePath '${link}'`,
 				],
 				desktopOpts,
 			);
@@ -308,7 +308,7 @@ async function codex(
 				remember(id);
 				onLog?.(`[thread] ${id}`);
 			}
-			if (event.type === "turn.started" && id && !thread) display(id);
+			if (event.type === "turn.started" && id) display(id);
 			if (event.type === "turn.failed") {
 				failure = event.error?.message || "turn failed";
 				onLog?.(`[failed] ${failure}`);
@@ -588,9 +588,15 @@ export async function runCli(opts) {
 	if (!runner) throw new AgentFailure(`不支持的 CLI Agent：${agent}`);
 	let shown;
 	function display(id) {
+		if (shown) return;
+		if (agent === "codex") opts.onLog?.("[display] requesting " + id);
 		shown ??= Promise.resolve()
 			.then(() => (opts.show ?? showDesktop)(agent, id))
-			.catch(() => "open-failed");
+			.catch(() => "open-failed")
+			.then(status => {
+				if (agent === "codex") opts.onLog?.("[display] " + status);
+				return status;
+			});
 	}
 	try {
 		const text = await runner(opts, display);

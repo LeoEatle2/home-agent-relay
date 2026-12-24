@@ -671,6 +671,7 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
 	const { res: c2 } = await send("follow", "codex", ["continue"]);
 	assert.equal(c2.text, "continue");
 	assert.equal(c2.session.cwd, realProject);
+	assert.equal(c2.session.display, "open-failed");
 	// Invalid --cwd fails cleanly
 	const { res: badCwd } = await send("new", "badcwd", [
 		"--cwd",
@@ -713,6 +714,7 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
 	assert.match(bad.text, /登录/);
 	assert.doesNotMatch(bad.text, /private-secret/);
 	assert.deepEqual(shown, [
+		["codex", codexId],
 		["codex", codexId],
 		["kimi", "k-102"],
 		["claude", claudeId],
