@@ -2,18 +2,53 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { snapshot,render,syncThread,shouldOpen,readTitles,displayTitle } from "../relay-display.mjs";
+import { snapshot,render,syncThread,readTitles,displayTitle } from "../relay-display.mjs";
 
 const thread=randomUUID();
 const row={job_id:randomUUID(),thread,topic:"demo",agent:"codex",turn_no:2};
-test("v5 resumes open once and newer workers do not double-open",()=>{
-	assert.equal(shouldOpen(row,""),true);
-	assert.equal(shouldOpen({...row,turn_no:1},""),false);
-	assert.equal(shouldOpen({...row,turn_no:1},"",true),true);
-	assert.equal(shouldOpen(row,"[display] requesting "+thread),false);
-	assert.equal(shouldOpen(row,"[display] requesting "+thread+"\n[display] open-failed"),true);
-	assert.equal(shouldOpen({...row,thread:"bad"},""),false);
-	assert.equal(shouldOpen({...row,agent:"kimi"},""),false);
+test("active and resumed threads get a verified metadata-only fallback after grace",async()=>{
+	for(const turn_no of [1,2]){
+		let name=null;
+		const seen=[];
+		const entry=()=>({id:thread,source:"exec",section:{id:"sec",name:"Relay 远程任务"},name});
+		const call=async(method,p)=>{
+			seen.push(method);
+			if(method==="thread/read")return {thread:entry()};
+			if(method==="thread/list")return {data:[entry()]};
+			if(method==="thread/name/set"){
+				assert.equal(p.threadId,thread);
+				assert.match(p.name,/^Relay · [0-9-]+ [0-9:]+$/);
+				name=p.name;
+				return {};
+			}
+			throw Error(method);
+		};
+		const task={...row,turn_no,status:"running",started_at:Date.now()};
+		assert.equal(await syncThread(call,task),null);
+		assert.equal(name,null);
+		task.started_at-=20000;
+		assert.ok(await syncThread(call,task));
+		assert.deepEqual(seen.slice(-4),["thread/read","thread/list","thread/name/set","thread/list"]);
+		name="我的名字";
+		assert.equal(await syncThread(call,task),name);
+	}
+});
+test("reconciliation notices stale entries and does not rename a custom section",async()=>{
+	const missing=[];
+	const t={id:thread,section:{id:"other",name:"自选"},source:"exec"};
+	const call=async method=>{
+		if(method==="thread/read")return {thread:t};
+		if(method==="thread/list")return {data:[t]};
+		throw Error(method);
+	};
+	const task={...row,pos:1,started_at:100};
+	await readTitles(call,[task],id=>missing.push(id));
+	assert.equal(await syncThread(call,task),null);
+	assert.deepEqual(missing,[]);
+	t.section.name="Relay 远程任务";
+	await readTitles(call,[task],id=>missing.push(id));
+	assert.deepEqual(missing,[thread]);
+	assert.equal(await syncThread(async(m,p)=>m==="thread/name/set"?{}:call(m,p),task),null);
 });
 test("dashboard updates a single row on follow and excludes prompt, output and unsafe links",()=>{
 	const d=new DatabaseSync(":memory:");
@@ -40,13 +75,16 @@ test("registration leaves an untitled thread alone for native automatic naming",
 		if(method==="thread/read")return {thread:{id:thread,source:"exec"}};
 		if(method==="threadSection/list")return {data:[{name:"Relay 远程任务",id:"sec"}]};
 		if(method==="thread/section/move"){assert.equal(p.sectionId,"sec");return {};}
-		if(method==="thread/list"){assert.deepEqual(p.sourceKinds,["exec"]);return {data:[{id:thread,section:{id:"sec"}}]};}
+		if(method==="thread/list"){assert.deepEqual(p.sourceKinds,["exec"]);return {data:[{id:thread,section:{id:"sec",name:"Relay 远程任务"}}]};}
 		throw Error(method);
 	};
 	await syncThread(call,row);
 	assert.equal(seen.length,4);
 	assert.ok(!seen.includes("thread/name/set"));
 	await assert.rejects(syncThread(call,{...row,thread:null}));
+	await assert.rejects(syncThread(async()=>({thread:{id:thread,source:"exec",archived:true}}),row),/not-relay-exec/);
+	await assert.rejects(syncThread(async(m,p)=>m==="thread/list"?
+		{data:[{id:thread,section:{id:"wrong",name:"其他"}}]}:call(m,p),row),/not-indexed/);
 	await assert.rejects(syncThread(async()=>({thread:{id:thread,source:"cli"}}),row));
 });
 test("list follows delayed native and custom titles without publishing topic codes",async()=>{

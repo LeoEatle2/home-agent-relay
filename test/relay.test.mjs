@@ -612,9 +612,12 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
   assert.equal(args[args.indexOf('--sandbox')+1],'read-only')
   assert.equal(args[args.indexOf('--model')+1],'gpt-6.3-astra')
   emit({type:'thread.started',thread_id:'${codexId}'})
+  writeFileSync('writer-active','yes')
   emit({type:'turn.started'})
   emit({type:'item.completed',item:{type:'agent_message',text}})
   emit({type:'turn.completed'})
+  await new Promise(resolve=>setTimeout(resolve,150))
+  writeFileSync('writer-active','no')
  }else if(args[0]==="-p"){
   const text=readFileSync(0,'utf8')
   if(text==='continue') assert.equal(args[args.indexOf('--resume')+1],'${claudeId}')
@@ -637,6 +640,7 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
  `,
 	);
 	const shown = [];
+	const writerStates = [];
 	const send = async (action, topic, args) => {
 		const id = randomUUID();
 		const task = makeTask(action, topic, args);
@@ -647,6 +651,7 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
 			trustedSender: publicId(key),
 			show: async (agent, thread) => {
 				shown.push([agent, thread]);
+				if (agent === "codex") writerStates.push(readFileSync(join(projectDir,"writer-active"),"utf8"));
 				if (agent === "codex") throw Error("display unavailable");
 				return "shared-history";
 			},
@@ -672,6 +677,7 @@ test("unified CLI runners (codex, kimi, claude), custom --cwd, logs, and restart
 	assert.equal(c2.text, "continue");
 	assert.equal(c2.session.cwd, realProject);
 	assert.equal(c2.session.display, "open-failed");
+	assert.deepEqual(writerStates,["no","no"]);
 	// Invalid --cwd fails cleanly
 	const { res: badCwd } = await send("new", "badcwd", [
 		"--cwd",

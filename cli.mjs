@@ -308,7 +308,6 @@ async function codex(
 				remember(id);
 				onLog?.(`[thread] ${id}`);
 			}
-			if (event.type === "turn.started" && id) display(id);
 			if (event.type === "turn.failed") {
 				failure = event.error?.message || "turn failed";
 				onLog?.(`[failed] ${failure}`);
@@ -342,6 +341,8 @@ async function codex(
 	if (proc.isAborted()) throw new CancelledError();
 	if (code !== 0 || !id || !complete || !reply || failure)
 		throw problem("codex", failure || stderr);
+	// Opening the desktop link resumes the thread. Wait for exec to release its writer.
+	display(id);
 	return reply;
 }
 

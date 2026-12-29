@@ -2,11 +2,10 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, isAbsolute, resolve } from "node:path";
-import { appendFileSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { validId, validTopic } from "./protocol.mjs";
-import { showDesktop } from "./cli.mjs";
 
 const sectionName = "Relay 远程任务";
 const statusNames = { running: "执行中", done: "已完成", failed: "失败", cancelled: "已取消" };
@@ -34,7 +33,7 @@ export function displayTitle(row,names) {
 		.join("").replace(/[\\\[\]|*_`<>~&]/gu, c=>"&#"+c.codePointAt(0)+";");
 }
 
-export async function readTitles(call,rows) {
+export async function readTitles(call,rows,onMissing=()=>{}) {
 	const ids=[...new Set(rows.filter(r=>r.pos===1 && r.agent==="codex" && validId(r.thread))
 		.map(r=>r.thread))];
 	const names=new Map();
@@ -42,9 +41,13 @@ export async function readTitles(call,rows) {
 		const includedThreadIds=ids.slice(i,i+100);
 		const result=await call("thread/list",{includedThreadIds,sourceKinds:["exec"],
 			useStateDbOnly:true,limit:100});
-		for(const t of result.data)
-			if(includedThreadIds.includes(t.id) && typeof t.name==="string" && t.name.trim())
-				names.set(t.id,t.name);
+		const byId=new Map(result.data.map(t=>[t.id,t]));
+		for(const id of includedThreadIds) {
+			const t=byId.get(id);
+			if (t?.name?.trim()) names.set(id,t.name);
+			if (!t?.section?.id || (!t.name?.trim() && t.section.name===sectionName))
+				onMissing(id);
+		}
 	}
 	return names;
 }
@@ -113,7 +116,7 @@ export async function syncThread(call, row) {
 	if (row.agent !== "codex" || !validId(threadId) || !validTopic(row.topic))
 		throw Error("bad-metadata");
 	const {thread:t}=await call("thread/read",{threadId,includeTurns:false});
-	if (t.id!==threadId || t.source!=="exec") throw Error("not-relay-exec");
+	if (t.id!==threadId || t.source!=="exec" || t.archived) throw Error("not-relay-exec");
 	if (!t.section) {
 		const list=await call("threadSection/list",{limit:100});
 		let section=list.data.find(s=>s.name===sectionName);
@@ -121,20 +124,24 @@ export async function syncThread(call, row) {
 		if (!section) section=(await call("threadSection/create",{name:sectionName})).section;
 		await call("thread/section/move",{threadId,sectionId:section.id});
 	}
-	// Leave native auto-titles and user renames entirely under Codex control.
-	const result=await call("thread/list",{includedThreadIds:[threadId],
-		sourceKinds:["exec"],useStateDbOnly:true,limit:1});
-	if (!result.data.some(r=>r.id===threadId && r.section?.id)) throw Error("not-indexed");
-	return result.data.find(r=>r.id===threadId)?.name || t.name;
-}
-
-// v5's installed signed worker only opens the first turn. Newer workers mark
-// display requests so they never compete with this compatibility path.
-export function shouldOpen(row, marker, allowActive=false) {
-	if (!validId(row.thread) || !validId(row.job_id) || row.agent!=="codex") return false;
-	if (marker.includes("[display] open-failed")) return true;
-	if (marker.includes("[display] requesting ")) return false;
-	return allowActive || row.turn_no > 1;
+	const lookup=async()=>{
+		const result=await call("thread/list",{includedThreadIds:[threadId],
+			sourceKinds:["exec"],useStateDbOnly:true,limit:1});
+		const entry=result.data.find(r=>r.id===threadId);
+		if (!entry?.section?.id || (!t.section && entry.section.name!==sectionName))
+			throw Error("not-indexed");
+		return entry;
+	};
+	let entry=await lookup();
+	// Never derive a title from a prompt or transport topic. Give native naming
+	// a grace period, and leave user-managed sections and existing names alone.
+	if (!entry.name?.trim() && !t.name?.trim() && entry.section.name===sectionName &&
+		Number.isFinite(row.started_at) && Date.now()-row.started_at>=15000) {
+		const name="Relay · "+time(row.started_at);
+		await call("thread/name/set",{threadId,name});
+		entry=await lookup();
+	}
+	return entry.name?.trim() || null;
 }
 
 export async function monitor(dir,parent,bin) {
@@ -148,9 +155,9 @@ export async function monitor(dir,parent,bin) {
 	try { guard.exec("BEGIN IMMEDIATE"); } catch(e) {
 		guard.close();db.close(); if(e.errcode===5) return; throw e;
 	}
-	const since=Date.now(), handled=new Set(), queue=new Map();
-	let version,previous,initial=true,working=false,rows=[],names=new Map();
-	let titleRefresh=0, refreshAttempts=0;
+	const queue=new Map();
+	let version,previous,initial=true,rows=[],names=new Map();
+	let titleRefresh=0;
 	function updateList() {
 		const content=render(rows,names);
 		if (content===previous) return;
@@ -160,34 +167,35 @@ export async function monitor(dir,parent,bin) {
 		previous=content;
 	}
 	const apiEnabled=process.env.HOME_AGENT_SHOW!=="off";
+	function enqueue(row) {
+		if (!apiEnabled || !bin || row.agent!=="codex" || !validId(row.thread) ||
+			!validId(row.job_id) || !validTopic(row.topic) || queue.has(row.thread)) return;
+		queue.set(row.thread,{row,after:Date.now(),attempts:0});
+	}
 	async function processQueue(){
-		if(working||!queue.size) return;
-		working=true;
+		// Use a single metadata connection for a burst. Never open or resume a
+		// running thread, including on recovery and on a follow-up turn.
+		const due=[...queue.values()].filter(x=>x.after<=Date.now()).slice(0,20);
+		if(!due.length) return;
+		const retry=item=>{
+			item.after=Date.now()+Math.min(60000,3000*2**item.attempts++);
+			if(item.attempts<=4) log("retry-display",item.row);
+			if(item.attempts>=5) queue.delete(item.row.thread);
+		};
 		try {
-			for (const [id,item] of queue) {
-				if(item.after>Date.now())continue;
-				const {row}=item;
-				try {
-					let marker="";
-					try {marker=readFileSync(join(dir,"logs",id+".log"),"utf8").slice(0,8192);}
-					catch {}
-					if(!item.opened && shouldOpen(row,marker,item.active)){
-						const status=await showDesktop("codex",row.thread);
-						item.opened=true;
-						log(status,row);
-					}
-					const title=await withDesktop(bin,call=>syncThread(call,row));
-					if (title) names.set(row.thread,title);
-					else {titleRefresh=Date.now()+12000;refreshAttempts=0;}
-					log("indexed",row);
-					queue.delete(id);
-				} catch(e) {
-					log("retry-"+(e.code||"display"),row);
-					if(++item.attempts>=4) {queue.delete(id);log("display-failed",row);}
-					else item.after=Date.now()+item.attempts*3000;
+			await withDesktop(bin,async call=>{
+				for(const item of due) {
+					const {row}=item;
+					try {
+						const title=await syncThread(call,row);
+						if(title) names.set(row.thread,title);
+						log(title?"metadata-verified":"indexed-no-title",row);
+						queue.delete(row.thread);
+						if(!title) titleRefresh=Math.min(titleRefresh,Date.now()+15000);
+					} catch {retry(item);}
 				}
-			}
-		} finally {working=false;}
+			});
+		} catch {for(const item of due) if(item.after<=Date.now()) retry(item);}
 	}
 	try {
 		db.exec("PRAGMA busy_timeout=1500");
@@ -198,35 +206,33 @@ export async function monitor(dir,parent,bin) {
 				const current=db.prepare("PRAGMA data_version").get().data_version;
 				if(current!==version) {
 					const next=snapshot(db);
-					if (initial || next.length!==rows.length || next.some((r,i)=>
-						r.job_id!==rows[i]?.job_id || r.status!==rows[i]?.status || r.thread!==rows[i]?.thread)) {
-						titleRefresh=initial?0:Date.now()+5000;
-						refreshAttempts=0;
-					}
+					const old=new Map(rows.map(r=>[r.job_id,r]));
 					rows=next;
 					for(const row of rows) {
-						if(!apiEnabled||row.agent!=="codex"||!validId(row.job_id)||!validId(row.thread)||
-							handled.has(row.job_id)||row.started_at<since && row.status!=="running")continue;
-						handled.add(row.job_id);
-						queue.set(row.job_id,{row,active:initial && row.status==="running",
-							attempts:0,after:Date.now()+1000,
-							opened:initial && process.argv.includes("--refresh-only")});
+						if(row.pos!==1) continue;
+						const prior=old.get(row.job_id);
+						if((!initial || row.status==="running") &&
+							(prior?.thread!==row.thread || prior?.status!==row.status)) {
+							queue.delete(row.thread);
+							enqueue(row);
+							titleRefresh=Math.min(titleRefresh,Date.now()+5000);
+						}
 					}
 					version=current;initial=false;
 				}
-				await processQueue();
 				if(apiEnabled && bin && Date.now()>=titleRefresh) {
-					titleRefresh=Infinity;
+					titleRefresh=Date.now()+60000;
 					try {
-						const currentNames=await withDesktop(bin,call=>readTitles(call,rows));
-						for(const [id,title] of currentNames) names.set(id,title);
-						if(rows.some(r=>r.pos===1 && r.agent==="codex" && validId(r.thread) &&
-							!names.has(r.thread)) && refreshAttempts++<3) titleRefresh=Date.now()+30000;
+						const missing=new Set();
+						names=await withDesktop(bin,call=>readTitles(call,rows,id=>missing.add(id)));
+						for(const row of rows)
+							if(row.pos===1 && missing.has(row.thread)) enqueue(row);
 					} catch {
-						if(refreshAttempts++<3) titleRefresh=Date.now()+30000;
+						titleRefresh=Date.now()+30000;
 						log("title-refresh-failed");
 					}
 				}
+				await processQueue();
 				updateList();
 			} catch(e) {log("snapshot-"+(e.code||"failed"));}
 			await delay(1700);
