@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, isAbsolute, resolve } from "node:path";
-import { appendFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, renameSync, writeFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { validId, validTopic } from "./protocol.mjs";
@@ -12,6 +12,44 @@ const statusNames = { running: "执行中", done: "已完成", failed: "失败",
 const time = ms => new Date(ms).toLocaleString("sv-SE", {hour12:false});
 const link = id => "codex://threads/" + id;
 const safe = s => validTopic(s) ? s : "—";
+const legacyName = /^Relay · \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u;
+function needsTitle(t) {
+	const name=t.name?.trim();
+	if (!name || legacyName.test(name)) return true;
+	// Some clients persist an automatic excerpt of the relay envelope.
+	const prefix=name.replace(/(?:…|\.\.\.)$/u,"").trim();
+	return /^来源 [a-f0-9-]{36} 本对话家中接力/u.test(prefix) &&
+		t.preview?.trim().startsWith(prefix);
+}
+
+// Only a deliberate heading or a short work title may supply free text.
+// Never copy the prompt, a project path, a transport ID or a timestamp.
+export function projectTitle(row, preview="") {
+	const text=String(preview ?? "").slice(0,3000);
+	const clean = value => {
+		if (!value || !/^[\p{L}\p{N} 《》·&（）()！!？，,。+×—_-]{1,36}$/u.test(value)
+			|| /[a-zA-Z0-9_-]{20}|token|secret|password|密钥|密码|凭据|验证码|\d{7}/iu.test(value)
+			|| value===row.topic) return "";
+		return value;
+	};
+	const explicit=clean(text.match(/^【会话标题[：:]([^】\r\n]+)】/u)?.[1]?.trim());
+	if (explicit) return explicit;
+	const work=clean(text.match(/《([^《》\r\n]{1,32})》/u)?.[1]?.trim());
+	const categories=[
+		[/lookbook|定妆|造型/i,"角色造型"], [/stage|舞台|loop|灯效|\bfx\b/i,"舞台与灯效"],
+		[/preferences|偏好|规则更新/i,"制作偏好"], [/渲染|render/i,"渲染任务"],
+		[/\bmv\b|分镜|样片|影片|成片|剪辑/i,"视频制作"], [/分轨|混音|专辑/,"分轨与混音"],
+		[/审片|验收|proof/i,"审片与验收"], [/建模|模型|资产|library/i,"模型与资产"],
+		[/\bdj\b|角色|绑定/i,"角色制作"], [/教堂|church/i,"教堂场景"],
+		[/网络|代理|health|vpn|连通/i,"连接检查"], [/同步|修复|排查|检查|故障/,"维护排查"],
+		[/归档|备份|整理|清理/,"文件整理"], [/开发|代码|测试/,"开发与测试"]
+	];
+	const classify=s=>categories.find(([re])=>re.test(s))?.[1];
+	const body=text.replace(/^来源 [a-f0-9-]{36} 本对话家中接力.*?不切其他 Agent。/u,"");
+	const category=classify(row.topic.replace(/[-_]/g," ")) || classify(body);
+	if (work) return "《"+work+"》"+(category?" · "+category:"");
+	return (category || "远程任务")+" · "+row.thread.slice(-5);
+}
 
 export function snapshot(db) {
 	return db.prepare(`SELECT job_id,topic,agent,status,thread,started_at,finished_at,
@@ -43,9 +81,21 @@ export async function readTitles(call,rows,onMissing=()=>{}) {
 			useStateDbOnly:true,limit:100});
 		const byId=new Map(result.data.map(t=>[t.id,t]));
 		for(const id of includedThreadIds) {
-			const t=byId.get(id);
+			let t=byId.get(id);
+			// Empty/interrupted turns can be readable but absent from thread/list.
+			if (!t) {
+				try {
+					const {thread}=await call("thread/read",{threadId:id,includeTurns:false});
+					if(thread.id!==id || thread.archived || thread.source!=="exec") continue;
+					t=thread;
+					if (!t.preview?.trim()) {
+						names.set(id,t.name?.trim() || "空会话");
+						continue;
+					}
+				} catch { continue; }
+			}
 			if (t?.name?.trim()) names.set(id,t.name);
-			if (!t?.section?.id || (!t.name?.trim() && t.section.name===sectionName))
+			if (!t?.section?.id || (needsTitle(t) && t.section.name===sectionName))
 				onMissing(id);
 		}
 	}
@@ -57,17 +107,60 @@ export function render(rows,names=new Map()) {
 	const lines = ["# Relay 远程任务", "",
 		"**执行中 " + rows.filter(r=>r.status==="running").length + "**　·　" +
 		latest.length + " 个话题　·　" + rows.length + " 次任务", "",
-		"按话题显示最近一轮。点击带链接的 Codex 话题打开原会话。没有会话 ID 的任务仅显示状态。", "",
+		"执行中的会话由后台写入，可打开[只读进度](./Relay-Progress.html)。任务结束后可点击标题回到原会话。", "",
 		"| 状态 | 任务 | 客户端 | 轮次 | 最近变化（本机时间） |",
 		"| :--- | :--- | :--- | ---: | :--- |"];
 	for (const r of latest) {
 		const title = displayTitle(r,names);
-		const label = r.agent === "codex" && validId(r.thread)
+		const label = r.agent === "codex" && validId(r.thread) && r.status==="running"
+			? "["+title+"](./Relay-Progress.html#t-"+r.thread+")"
+			: r.agent === "codex" && validId(r.thread)
 			? "[" + title + "](" + link(r.thread) + ")" : title;
 		lines.push("| " + [statusNames[r.status] || "待确认", label, safe(r.agent),
 			r.turns, time(r.finished_at ?? r.started_at)].join(" | ") + " |");
 	}
 	return lines.join("\n") + "\n";
+}
+
+const html=s=>String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+// Only the first line of an assistant update. Never copy commands or link targets.
+export function progressLines(log) {
+	const result=[];
+	for(const line of log.split(/\r?\n/)) {
+		const match=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) \[agent\] (.{1,400})$/u.exec(line);
+		if (!match || !Number.isFinite(Date.parse(match[1]))) continue;
+		const text=match[2].replace(/!?\[([^\]]*)\]\([^)]+\)/gu,"$1")
+			.replace(/(?:https?:\/\/|file:|[a-z]:[\\/])\S+/giu,"…")
+			.replace(/[\p{Cc}\p{Bidi_Control}*]/gu,"").trim();
+		if(!text || /密钥|令牌|密码|凭据|验证码|token|cookie|authorization|bearer|password|secret|[a-zA-Z0-9_-]{28}/iu.test(text)) continue;
+		result.push([time(Date.parse(match[1])),text]);
+	}
+	return result.slice(-4).reverse();
+}
+
+export function progressPage(rows,names,updates) {
+	const projects=rows.filter(r=>r.pos===1 && r.agent==="codex" && validId(r.thread));
+	const busy=new Set(rows.filter(r=>r.status==="running").map(r=>r.thread));
+	const sections=projects.map(r=>{
+		const title=html(Array.from(names.get(r.thread)||"等待命名").slice(0,72).join(""));
+		const id=r.thread;
+		const status=html(statusNames[r.status]||"待确认");
+		if(!busy.has(id)) return '<div id="t-'+id+'"><span>'+status+'</span><a href="'+link(id)+'">'+title+'</a></div>';
+		const updatesHtml=(updates.get(id)||[]).map(([at,text])=>'<p><time>'+html(at)+'</time>'+html(text)+'</p>').join("");
+		return '<section id="t-'+id+'"><h2>'+title+'</h2>'+(updatesHtml||"<p>执行中，等待可显示的进度。</p>")+'</section>';
+	});
+	return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
+		'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'">'+
+		'<meta http-equiv="refresh" content="30"><title>Relay · 只读进度</title>'+
+		'<style>body{max-width:850px;margin:40px auto;padding:0 5%;font:16px/1.65 system-ui;color:#e1e8f2;background:#10161f;overflow-wrap:anywhere}h1{margin:0}h2{font-size:20px;margin:0}section{background:#1a2433;padding:20px 26px;border-radius:14px;margin:20px 0}p{margin:12px 0 0}time,span,small{color:#a1afc5;font-size:14px}time{display:block}span{margin-right:16px}a{color:#88dccc}div{padding:10px 0;border-bottom:1px solid #273447}:target{outline:2px solid #88dccc}</style>'+
+		'<h1>Relay 任务进度</h1><small>本机只读 · 每 30 秒刷新 · 每个执行中任务显示最近四条简报的首行。任务结束后，点击标题打开原对话。</small>'+
+		sections.join("\n")+'</html>';
+}
+
+function writeAtomic(file,content) {
+	const temp=file+"."+process.pid+".tmp";
+	writeFileSync(temp,content,{mode:0o600});
+	renameSync(temp,file);
 }
 
 // Use only the local app server's metadata endpoints. No turn/start or resume.
@@ -133,11 +226,11 @@ export async function syncThread(call, row) {
 		return entry;
 	};
 	let entry=await lookup();
-	// Never derive a title from a prompt or transport topic. Give native naming
-	// a grace period, and leave user-managed sections and existing names alone.
-	if (!entry.name?.trim() && !t.name?.trim() && entry.section.name===sectionName &&
+	// Recheck both views before writing. Preserve typed names and custom sections.
+	if (needsTitle(entry) && needsTitle(t) && entry.section.name===sectionName &&
+		(!t.section || t.section.name===sectionName) &&
 		Number.isFinite(row.started_at) && Date.now()-row.started_at>=15000) {
-		const name="Relay · "+time(row.started_at);
+		const name=projectTitle(row,t.preview);
 		await call("thread/name/set",{threadId,name});
 		entry=await lookup();
 	}
@@ -156,14 +249,37 @@ export async function monitor(dir,parent,bin) {
 		guard.close();db.close(); if(e.errcode===5) return; throw e;
 	}
 	const queue=new Map();
+	const recent=new Map();
+	let lastPage;
+	function updateProgress(){
+		const live=new Set(), updates=new Map();
+		for(const row of rows){
+			if(row.pos!==1 || row.status!=="running" || row.agent!=="codex" ||
+				!validId(row.job_id) || !validId(row.thread)) continue;
+			const file=join(dir,"logs",row.job_id+".log");
+			live.add(file);
+			try {
+				const stat=statSync(file);
+				if(!stat.isFile() || stat.size>2*1024*1024+1024) continue;
+				const key=stat.size+":"+stat.mtimeMs;
+				if(recent.get(file)?.key!==key)
+					recent.set(file,{key,lines:progressLines(readFileSync(file,"utf8"))});
+				updates.set(row.thread,recent.get(file).lines);
+			} catch { /* No progress yet. */ }
+		}
+		for(const file of recent.keys()) if(!live.has(file)) recent.delete(file);
+		const page=progressPage(rows,names,updates);
+		if(page!==lastPage) {
+			writeAtomic(join(dir,"Relay-Progress.html"),page);
+			lastPage=page;
+		}
+	}
 	let version,previous,initial=true,rows=[],names=new Map();
 	let titleRefresh=0;
 	function updateList() {
 		const content=render(rows,names);
 		if (content===previous) return;
-		const temp=file+"."+process.pid+".tmp";
-		writeFileSync(temp,content,{mode:0o600});
-		renameSync(temp,file);
+		writeAtomic(file,content);
 		previous=content;
 	}
 	const apiEnabled=process.env.HOME_AGENT_SHOW!=="off";
@@ -234,6 +350,7 @@ export async function monitor(dir,parent,bin) {
 				}
 				await processQueue();
 				updateList();
+				try { updateProgress(); } catch { log("progress-unavailable"); }
 			} catch(e) {log("snapshot-"+(e.code||"failed"));}
 			await delay(1700);
 		}

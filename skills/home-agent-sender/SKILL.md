@@ -5,6 +5,7 @@ description: 从 Mac 通过 Home Agent Relay 连接家用 Windows。通过独立
 
 先执行 `home-agent probe` 或 `home-agent status` 核对工作端状态（预期 `v5 cli-only`、`owner=supervisor`、`events=sse`、`worker=ready`）。CLI 版本仅代表本机已安装，不代表模型登录有效；不要因失败自动切换 Agent 或重复提交。
 
+- 新建 Codex 项目时，在正文首行写 `【会话标题：项目名 · 具体工作】`，用实际项目和任务替换示例，控制在 36 字以内。避免路径、账号、密钥和内部话题编号。续聊保留原名。
 - **固定话题自动新建/续聊（推荐）**：`home-agent chat <话题> [--agent codex|kimi|claude] [--cwd <Windows绝对路径>] [--model MODEL] [--effort LEVEL|--persistent] [--access read|write|full] < 正文`。Windows 查本地 `topics` 记录决定新建还是续聊，回执 `decision` 显示 `new` 或 `follow`。续聊时省略配置沿用原设置。
 - **一次性新任务**：`home-agent run [--agent codex|kimi|claude] [--cwd <Windows绝对路径>] ... < 正文`。直接启动独立 CLI 会话，不经过额外主模型中转。
 - **显式新建 / 续聊**：`home-agent new <话题> ...` 与 `home-agent follow <话题>`。Codex 默认 `gpt-6.3-astra`、`persistent`、`full`；检查类任务优先 `--access read`。

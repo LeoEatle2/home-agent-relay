@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { snapshot,render,syncThread,readTitles,displayTitle } from "../relay-display.mjs";
+import { snapshot,render,syncThread,readTitles,displayTitle,projectTitle,progressLines,progressPage } from "../relay-display.mjs";
 
 const thread=randomUUID();
 const row={job_id:randomUUID(),thread,topic:"demo",agent:"codex",turn_no:2};
@@ -17,7 +17,7 @@ test("active and resumed threads get a verified metadata-only fallback after gra
 			if(method==="thread/list")return {data:[entry()]};
 			if(method==="thread/name/set"){
 				assert.equal(p.threadId,thread);
-				assert.match(p.name,/^Relay · [0-9-]+ [0-9:]+$/);
+				assert.equal(p.name,"远程任务 · "+thread.slice(-5));
 				name=p.name;
 				return {};
 			}
@@ -61,12 +61,73 @@ test("dashboard updates a single row on follow and excludes prompt, output and u
 	const rows=snapshot(d);
 	assert.equal(rows[0].turn_no,2);
 	const text=render(rows);
-	assert.equal(text.split("codex://threads/"+thread).length,2);
+	assert.ok(text.includes("Relay-Progress.html#t-"+thread));
+	assert.ok(!text.includes("codex://threads/"+thread));
 	assert.match(text,/执行中 1/);
 	assert.doesNotMatch(text,/private|malformed/);
 	d.exec("UPDATE tasks SET status='done',finished_at=210 WHERE status='running'");
 	assert.match(render(snapshot(d)),/执行中 0/);
+	assert.ok(render(snapshot(d)).includes("codex://threads/"+thread));
 	d.close();
+});
+
+test("project titles use bounded headings or work names and never dump prompts or opaque topics",()=>{
+	assert.equal(projectTitle(row,"【会话标题：雨夜 · 第一幕】\n制作分镜"),"雨夜 · 第一幕");
+	assert.equal(projectTitle(row,"来源 0000 家中接力。为《雨夜》制作分镜"),"《雨夜》 · 视频制作");
+	for(const text of ["《https://example.org/private》","【会话标题：密码1234】","《demo》","非公开的委托内容","【会话标题：A\u202eB】"]){
+		assert.equal(projectTitle(row,text),"远程任务 · "+thread.slice(-5));
+	}
+});
+
+test("timestamps are queued and migrated once without touching a new native name",async()=>{
+	let name="Relay · 2026-12-29 19:00:10",writes=0;
+	const current=()=>({id:thread,section:{id:"s",name:"Relay 远程任务"},source:"exec",name,preview:"《雾》之外的《天空》样片"});
+	const call=async(m,p)=>{
+		if(m==="thread/list") return {data:[current()]};
+		if(m==="thread/read") return {thread:current()};
+		if(m==="thread/name/set"){writes++;name=p.name;return {};}
+		throw Error(m);
+	};
+	const r={...row,pos:1,started_at:1};
+	const queue=[];
+	await readTitles(call,[r],id=>queue.push(id));
+	assert.deepEqual(queue,[thread]);
+	await syncThread(call,r);
+	assert.doesNotMatch(name,/Relay ·/);
+	assert.equal(await syncThread(call,r),name);
+	assert.equal(writes,1);
+	name="Relay · 2026-12-29 19:00:10";
+	await syncThread(async(m,p)=>{
+		if(m==="thread/list")name="用户的标题";
+		return call(m,p);
+	},r);
+	assert.equal(writes,1);
+});
+
+test("an empty thread missing from the list is readable and does not spin",async()=>{
+	const calls=[];
+	const names=await readTitles(async(m,p)=>{
+		calls.push(m);
+		if(m==="thread/list")return {data:[]};
+		assert.equal(p.includeTurns,false);
+		return {thread:{id:thread,source:"exec",name:"连通检查",preview:""}};
+	},[{...row,pos:1}],()=>assert.fail("should not queue an empty thread"));
+	assert.equal(names.get(thread),"连通检查");
+	assert.deepEqual(calls,["thread/list","thread/read"]);
+});
+
+test("only safe local assistant updates are shown during execution and links return after completion",()=>{
+	const stamp="2026-12-29T11:12:13.123Z ";
+	const lines=progressLines(["[cmd] private","[agent] [片段](file:///private) <script>","[agent] token: private","[agent] *完成*"].map(t=>stamp+t).join("\n"));
+	assert.equal(lines.length,2);
+	const r={...row,pos:1,status:"running"};
+	const show=()=>progressPage([r],new Map([[thread,"<项目>"]]),new Map([[thread,lines]]));
+	assert.match(show(),/&lt;项目&gt;/);
+	assert.match(show(),/&lt;script&gt;/);
+	assert.doesNotMatch(show(),/private|<script>|codex:\/\//);
+	r.status="done";
+	assert.ok(show().includes("codex://threads/"+thread));
+	assert.doesNotMatch(show(),/&lt;script&gt;/);
 });
 test("registration leaves an untitled thread alone for native automatic naming",async()=>{
 	const seen=[];
